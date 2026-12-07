@@ -22,7 +22,7 @@ flowchart LR
 | Adapters | FastAPI и Kafka как входы, SQLAlchemy и Kafka как выходы, сериализация событий |
 | Composition root | Настройки, DI, lifespan, TaskGroup, управление ресурсами |
 
-Исходные зависимости направлены к Domain и Application. Отдельный `AsyncSession` выделяется каждой единице работы. Пул SQLAlchemy ограничен, проверяет соединения при получении и освобождается при остановке. Alembic применяется отдельной командой до запуска данного сервиса. Проверка драйвера на Windows учитывает требования psycopg к SelectorEventLoop.
+Исходные зависимости направлены к Domain и Application. Отдельный `AsyncSession` выделяется каждой единице работы через `async_sessionmaker.begin()`. Пул SQLAlchemy ограничен, проверяет соединения при получении и освобождается при остановке. Alembic применяется отдельной командой до запуска данного сервиса. Проверка драйвера на Windows учитывает требования psycopg к SelectorEventLoop. [ADR-0006](docs/adr/0006-service-persistence.md)
 
 ## Заказ и платёж
 

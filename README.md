@@ -2,7 +2,7 @@
 
 Выпускной проект курса Python Developer Professional OTUS. Система принимает заказы, асинхронно имитирует оплату и возвращает итоговый статус. Проект исследует, как транзакции PostgreSQL, Transactional Outbox и Idempotent Consumer позволяют пережить недоступность Kafka и повторную доставку событий.
 
-На текущем этапе готовы проектная документация, инструменты проверки, стенд PostgreSQL и Kafka и [контракты событий v1](docs/event-contracts-v1.md). API и обработчики появятся по [дорожной карте](ROADMAP.md).
+На текущем этапе готовы проектная документация, инструменты проверки, стенд PostgreSQL и Kafka, [контракты событий v1](docs/event-contracts-v1.md) и схемы обеих БД. API и обработчики появятся по [дорожной карте](ROADMAP.md).
 
 ## Как устроен MVP
 
@@ -37,10 +37,19 @@ docker compose down
 
 Стенд публикует порты только на loopback. По умолчанию Orders DB доступна на порту 25432, Payments DB — 25433, Kafka — 19092. Порты можно задать переменными `ORDERS_DB_PORT`, `PAYMENTS_DB_PORT` и `KAFKA_PORT`. Учётные данные PostgreSQL заданы в Compose для локального стенда. Команда `down` сохраняет именованные тома.
 
-Интеграционные тесты создают отдельный стенд через Testcontainers и удаляют его после завершения. Проверяются SQLAlchemy Async, топики, сообщения и групповое смещение Kafka после пересоздания контейнера.
+Интеграционные тесты создают отдельный стенд через Testcontainers и удаляют его после завершения. Проверяются миграции, транзакции, восстановление пула PostgreSQL, топики, сообщения и групповое смещение Kafka после пересоздания контейнера.
 
 ```text
 uv run --no-sync --offline --no-python-downloads python -m pytest -q integration_tests
+```
+
+### Миграции PostgreSQL
+
+Задай `ORDERS_DATABASE_URL` и `PAYMENTS_DATABASE_URL` в окружении. Для каждого URL используй диалект `postgresql+psycopg` и укажи адрес своей PostgreSQL. Применяй обе цепочки из корня проекта после запуска контейнеров.
+
+```text
+uv run --no-sync alembic -c migrations/order/alembic.ini upgrade head
+uv run --no-sync alembic -c migrations/payment/alembic.ini upgrade head
 ```
 
 ### Локальные настройки Aider и сервисов

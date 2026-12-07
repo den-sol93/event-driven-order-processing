@@ -20,6 +20,7 @@ TEXT_NAMES = {
 TEXT_SUFFIXES = {
     ".ini",
     ".json",
+    ".mako",
     ".md",
     ".ps1",
     ".py",
