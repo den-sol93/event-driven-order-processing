@@ -11,7 +11,7 @@ def main() -> int:
         ("ruff", "check", "."),
         ("ruff", "format", "--check", "."),
         ("mypy", "."),
-        ("pytest", "-q"),
+        ("pytest", "-q", "--cov", "--cov-report=term-missing"),
     )
     failed = False
     for args in checks:
