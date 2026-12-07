@@ -49,3 +49,19 @@
 **Коммит.** `feat: verify kafka and postgres infrastructure` в локальной ветке `feature/mvp-010-infrastructure`.
 
 **Следующий шаг.** MVP-020 — добавить контракты v1 и включить фактическую проверку 100% покрытия строк и ветвлений прикладных пакетов в общей команде и CI.
+
+## MVP-010.1 · 2026-12-07 · подключение GitHub
+
+**Результат.** Создан [закрытый репозиторий](https://github.com/den-sol93/event-driven-order-processing), настроен origin, отправлены `main` и `feature/mvp-010-infrastructure`. Из feature-ветки открыт [PR №1](https://github.com/den-sol93/event-driven-order-processing/pull/1) с объёмом изменений, результатами локальных проверок и критериями приёмки.
+
+**Файлы.** .github/workflows/checks.yml и PROGRESS.md.
+
+**Проверки.**
+
+- Перед отправкой Gitleaks проверил три коммита, секретов не обнаружил. Отдельная проверка отслеживаемых файлов и деревьев коммитов не обнаружила приватных путей или файлов Aider. Совпадение по паролю проверено вручную: значение берётся из роли локального интеграционного теста.
+- [Первый запуск main](https://github.com/den-sol93/event-driven-order-processing/actions/runs/47898790720) и [первый запуск PR](https://github.com/den-sol93/event-driven-order-processing/actions/runs/47898799950) прошли на Windows и Ubuntu. В PR успешно выполнен и шаг интеграционных тестов на Ubuntu.
+- Первый запуск показал, что закреплённый setup-uv игнорирует параметр `python-version-file`. В PR добавлен явный шаг `uv python install`, который использует `.python-version`. Локально подтверждены Python 3.15.2, проверка lock-файла, Ruff, mypy и pytest. Результаты последнего запуска доступны в [Checks PR №1](https://github.com/den-sol93/event-driven-order-processing/pull/1/checks).
+
+**Коммит.** `ci: install pinned Python and record GitHub checks` в `feature/mvp-010-infrastructure`.
+
+**Следующий шаг.** PR открыт и ожидает решения владельца о слиянии. Следующая инженерная задача — MVP-020.
