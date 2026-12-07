@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -10,11 +11,12 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from psycopg.errors import UniqueViolation
+from psycopg.errors import CheckViolation, UniqueViolation
 from sqlalchemy import URL, Table, create_engine, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 from testcontainers.compose import DockerCompose
 
 from order_service import persistence as orders
@@ -56,19 +58,32 @@ def database(
     directory = "order" if role == "orders" else "payment"
     config = Config(str(ROOT / "migrations" / directory / "alembic.ini"))
 
-    with pytest.MonkeyPatch.context() as env:
-        env.setenv(
-            f"{role.upper()}_DATABASE_URL", url.render_as_string(hide_password=False)
-        )
-        command.upgrade(config, "head")
-        yield DatabaseCase(
-            url,
-            config,
-            entity,
-            module.outbox,
-            module.processed_events,
-            module.create_database,
-        )
+    schema = f"test_{uuid4().hex}"
+    schema_url = url.update_query_dict({"options": f"-csearch_path={schema}"})
+    admin = create_engine(url, poolclass=NullPool, connect_args={"connect_timeout": 5})
+    try:
+        with admin.begin() as connection:
+            connection.execute(CreateSchema(schema))
+        try:
+            with pytest.MonkeyPatch.context() as env:
+                env.setenv(
+                    f"{role.upper()}_DATABASE_URL",
+                    schema_url.render_as_string(hide_password=False),
+                )
+                command.upgrade(config, "head")
+                yield DatabaseCase(
+                    schema_url,
+                    config,
+                    entity,
+                    module.outbox,
+                    module.processed_events,
+                    module.create_database,
+                )
+        finally:
+            with admin.begin() as connection:
+                connection.execute(DropSchema(schema, cascade=True))
+    finally:
+        admin.dispose()
 
 
 def test_migrations_match_the_service_metadata(database: DatabaseCase) -> None:
@@ -119,9 +134,10 @@ def test_transaction_commit_and_atomic_rollback(database: DatabaseCase) -> None:
 
 async def assert_transactions(database: DatabaseCase) -> None:
     engine, sessions = database.create_database(database.url)
+    committed_event = uuid4()
     try:
         async with sessions.begin() as writer, engine.connect() as reader:
-            committed = await write_changes(writer, database, uuid4())
+            committed = await write_changes(writer, database, committed_event)
             assert (
                 await reader.scalar(
                     select(func.count())
@@ -175,32 +191,45 @@ async def assert_transactions(database: DatabaseCase) -> None:
                 is None
             )
             assert (
-                await reader.scalar(select(func.count()).select_from(database.outbox))
-                == 1
+                await reader.scalar(
+                    select(database.outbox.c.event_id).where(
+                        database.outbox.c.event_id == committed_event
+                    )
+                )
+                == committed_event
             )
             assert (
-                await reader.scalar(select(func.count()).select_from(database.inbox))
-                == 1
+                await reader.scalar(
+                    select(database.inbox.c.event_id).where(
+                        database.inbox.c.event_id == committed_event
+                    )
+                )
+                == committed_event
             )
     finally:
         await engine.dispose()
 
 
-async def write_changes(
-    session: AsyncSession, database: DatabaseCase, event_id: UUID
-) -> UUID:
-    entity_id = uuid4()
-    order_id = entity_id
+def entity_values(entity: Table, entity_id: UUID, order_id: UUID) -> dict[str, object]:
     values: dict[str, object] = {
         "id": entity_id,
         "correlation_id": uuid4(),
         "amount_minor": 129900,
         "currency": "RUB",
     }
-    if database.entity.name == "payments":
-        order_id = uuid4()
+    if entity.name == "payments":
         values.update(order_id=order_id, status="completed")
-    await session.execute(database.entity.insert(), values)
+    return values
+
+
+async def write_changes(
+    session: AsyncSession, database: DatabaseCase, event_id: UUID
+) -> UUID:
+    entity_id = uuid4()
+    order_id = entity_id if database.entity.name == "orders" else uuid4()
+    await session.execute(
+        database.entity.insert(), entity_values(database.entity, entity_id, order_id)
+    )
     await session.execute(
         database.outbox.insert(),
         {
@@ -241,3 +270,215 @@ async def assert_pool_recovery(database: DatabaseCase) -> None:
     finally:
         await observer.dispose()
         await engine.dispose()
+
+
+def test_cancellation_cleanup(database: DatabaseCase) -> None:
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(assert_cancellation_cleanup(database))
+
+
+async def assert_cancellation_cleanup(database: DatabaseCase) -> None:
+    engine, sessions = database.create_database(database.url)
+    event_id = uuid4()
+    written: asyncio.Future[UUID] = asyncio.get_running_loop().create_future()
+
+    async def write_before_commit() -> None:
+        async with sessions.begin() as writer:
+            written.set_result(await write_changes(writer, database, event_id))
+            await asyncio.Event().wait()
+
+    try:
+        async with asyncio.timeout(15):
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(write_before_commit())
+                entity_id = await written
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            async with engine.connect() as reader:
+                for column, key in (
+                    (database.entity.c.id, entity_id),
+                    (database.outbox.c.event_id, event_id),
+                    (database.inbox.c.event_id, event_id),
+                ):
+                    assert (
+                        await reader.scalar(select(column).where(column == key)) is None
+                    )
+
+            async with sessions.begin() as writer:
+                recovered_id = await write_changes(writer, database, uuid4())
+            async with engine.connect() as reader:
+                column = database.entity.c.id
+                assert (
+                    await reader.scalar(select(column).where(column == recovered_id))
+                    == recovered_id
+                )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "orders_check", "payments_check"),
+    [
+        pytest.param(
+            "amount_minor",
+            0,
+            "check_amount_minor_positive",
+            "ck_payments_amount_positive",
+            id="zero",
+        ),
+        pytest.param(
+            "amount_minor",
+            -1,
+            "check_amount_minor_positive",
+            "ck_payments_amount_positive",
+            id="negative",
+        ),
+        pytest.param(
+            "currency",
+            "JPY",
+            "check_currency_allowed",
+            "ck_payments_currency_valid",
+            id="currency",
+        ),
+        pytest.param(
+            "status",
+            "unknown",
+            "check_status_allowed",
+            "ck_payments_status_valid",
+            id="status",
+        ),
+    ],
+)
+def test_entity_rejects_invalid_values(
+    database: DatabaseCase,
+    field: str,
+    value: object,
+    orders_check: str,
+    payments_check: str,
+) -> None:
+    entity = database.entity
+    values = entity_values(entity, uuid4(), uuid4()) | {field: value}
+    expected = orders_check if entity.name == "orders" else payments_check
+    assert_check_violation(database.url, entity, values, expected)
+
+
+LEASE_TOKEN = UUID("8aab75c6-46ce-43ab-ad12-946bcf6cb120")
+LEASE_EXPIRES = datetime(2099, 1, 1, tzinfo=UTC)
+PUBLISHED_AT = datetime(2026, 12, 8, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "orders_check", "payments_check"),
+    [
+        pytest.param(
+            {"attempts": -1},
+            "check_attempts_non_negative",
+            "ck_outbox_attempts_non_negative",
+            id="negative-attempts",
+        ),
+        pytest.param(
+            {"lease_token": LEASE_TOKEN},
+            "check_lease_token_expires_together",
+            "ck_outbox_lease_consistency",
+            id="token-without-expiry",
+        ),
+        pytest.param(
+            {"lease_expires_at": LEASE_EXPIRES},
+            "check_lease_token_expires_together",
+            "ck_outbox_lease_consistency",
+            id="expiry-without-token",
+        ),
+        pytest.param(
+            {
+                "lease_token": LEASE_TOKEN,
+                "lease_expires_at": LEASE_EXPIRES,
+                "published_at": PUBLISHED_AT,
+            },
+            "check_published_implies_lease_cleared",
+            "ck_outbox_published_clears_lease",
+            id="published-with-active-lease",
+        ),
+    ],
+)
+def test_outbox_rejects_invalid_state(
+    database: DatabaseCase,
+    overrides: dict[str, object],
+    orders_check: str,
+    payments_check: str,
+) -> None:
+    values = {
+        "event_id": uuid4(),
+        "order_id": uuid4(),
+        "topic": "integration",
+        "payload": b"{}",
+    }
+    expected = orders_check if database.entity.name == "orders" else payments_check
+    assert_check_violation(database.url, database.outbox, values | overrides, expected)
+
+
+@pytest.mark.parametrize("database", ["payments"], indirect=True)
+@pytest.mark.parametrize(
+    ("status", "reason", "expected"),
+    [
+        pytest.param(
+            "failed",
+            None,
+            "ck_payments_reason_required_on_failure",
+            id="failed-without-reason",
+        ),
+        pytest.param(
+            "completed",
+            "declined",
+            "ck_payments_reason_required_on_failure",
+            id="completed-with-reason",
+        ),
+        pytest.param(
+            "failed",
+            "Invalid reason",
+            "ck_payments_reason_pattern",
+            id="invalid-reason",
+        ),
+    ],
+)
+def test_payment_rejects_an_invalid_reason(
+    database: DatabaseCase, status: str, reason: str | None, expected: str
+) -> None:
+    values = entity_values(database.entity, uuid4(), uuid4())
+    values.update(status=status, reason_code=reason)
+    assert_check_violation(database.url, database.entity, values, expected)
+
+
+@pytest.mark.parametrize("database", ["payments"], indirect=True)
+def test_payment_order_id_is_unique(database: DatabaseCase) -> None:
+    engine = create_engine(database.url, poolclass=NullPool)
+    try:
+        order_id = uuid4()
+        with pytest.raises(IntegrityError) as failure, engine.begin() as connection:
+            # Different primary keys ensure only order_id can cause the conflict.
+            connection.execute(
+                database.entity.insert(),
+                entity_values(database.entity, uuid4(), order_id),
+            )
+            connection.execute(
+                database.entity.insert(),
+                entity_values(database.entity, uuid4(), order_id),
+            )
+        assert isinstance(failure.value.orig, UniqueViolation)
+        assert failure.value.orig.diag.constraint_name == "uq_payments_order_id"
+    finally:
+        engine.dispose()
+
+
+def assert_check_violation(
+    url: URL, table: Table, values: dict[str, object], expected: str
+) -> None:
+    engine = create_engine(url, poolclass=NullPool)
+    try:
+        with pytest.raises(IntegrityError) as failure, engine.begin() as connection:
+            connection.execute(table.insert(), values)
+        assert isinstance(failure.value.orig, CheckViolation)
+        assert failure.value.orig.diag.constraint_name == expected
+    finally:
+        engine.dispose()
