@@ -1,0 +1,44 @@
+# Event-driven Order Processing System
+
+Выпускной проект курса Python Developer Professional OTUS. Система принимает заказы, асинхронно имитирует оплату и возвращает итоговый статус. Проект исследует, как транзакции PostgreSQL, Transactional Outbox и Idempotent Consumer позволяют пережить недоступность Kafka и повторную доставку событий.
+
+На текущем этапе готовы проектная документация и инструменты проверки. API, обработчики и контейнерный сценарий запуска появятся по [дорожной карте](ROADMAP.md).
+
+## Как устроен MVP
+
+1. Order Service принимает заказ по HTTP и сохраняет заказ и `order.created` одной транзакцией в своей PostgreSQL.
+2. Publisher доставляет событие в Kafka. При временной недоступности брокера запись остаётся в outbox.
+3. Payment Service обрабатывает событие, записывает результат симуляции и создаёт `payment.completed` или `payment.failed` в своей PostgreSQL.
+4. Order Service получает результат и обновляет заказ. Оба потребителя подтверждают смещение после локального коммита, а повторные события распознают по `event_id`.
+
+[Архитектура и сценарии отказов](ARCHITECTURE.md) · [Решения (ADR)](docs/adr/) · [Текущее состояние](PROGRESS.md) · [Правила разработки](AGENTS.md)
+
+## Локальная настройка
+
+Для текущих проверок нужны Git, uv и Python из `.python-version`. Команды одинаковы в PowerShell 7 и Linux. Для будущих интеграционных проверок понадобятся работающий Docker Engine с Linux-контейнерами и Docker Compose.
+
+```text
+uv python install
+uv sync --locked
+uv lock --check
+uv run --no-sync --offline --no-python-downloads python scripts/verify.py
+```
+
+Скрипт запускает Ruff check, Ruff format, строгий mypy и pytest. Сейчас pytest проверяет правила текстовых файлов. Порог покрытия строк и ветвей 100% задан в конфигурации и войдёт в обязательный запуск проверок одновременно с первым прикладным модулем (MVP-020).
+
+### Локальные настройки Aider и сервисов
+
+Задай у себя `ORDER_PROJECT_AI_DIR` как путь к каталогу вне репозитория. Храни там отдельные конфигурацию проекта, параметры модели и историю Aider. Выставь `auto-commits: false`, `dirty-commits: false` и направь `input-history-file` и `chat-history-file` в этот каталог. Укажи `ollama_chat/qwen-dev-p0:latest` для основной и слабой моделей и `diff` для формата. Для тестовой команды используй локальный запуск `python scripts/verify.py` через `uv run --no-sync --offline --no-python-downloads`. Если существующий профиль содержит контекст другого проекта, создай отдельный профиль.
+
+Пример запуска из PowerShell 7 для одной задачи:
+
+```powershell
+$env:PYTHONUTF8 = '1'
+aider --config (Join-Path $env:ORDER_PROJECT_AI_DIR 'aider-order.conf.yml') --model-settings-file (Join-Path $env:ORDER_PROJECT_AI_DIR 'aider-qwen-settings.yml') --read AGENTS.md
+```
+
+Сервисы будут получать машинные параметры из переменных окружения. Для Compose можно будет передать внешний файл через `docker compose --env-file`. Публичный пример появится вместе с Compose и будет содержать только имена параметров и демонстрационные значения.
+
+## Разработка
+
+Создавай короткоживущую feature-ветку для задачи из дорожной карты. Указывай ID, фактические проверки и связанные ADR в PR. GitHub Actions настроен для запуска базовых проверок на Windows и Linux после подключения GitHub.
