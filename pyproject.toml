@@ -4,7 +4,14 @@ version = "0.1.0"
 description = "Reliable event-driven order processing with PostgreSQL and Kafka"
 readme = "README.md"
 requires-python = ">=3.15,<3.16"
-dependencies = []
+dependencies = [
+    "aiokafka>=0.15,<0.16",
+    "alembic>=1.18,<2",
+    "fastapi>=0.165.2,<1",
+    "psycopg[binary]>=3.3.9,<4",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
+    "uvicorn>=0.55,<1",
+]
 
 [dependency-groups]
 dev = [
@@ -13,6 +20,7 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
+    "testcontainers>=4.15,<5",
 ]
 
 [tool.uv]
@@ -27,6 +35,10 @@ select = ["E4", "E7", "E9", "F", "I"]
 [tool.mypy]
 python_version = "3.15"
 strict = true
+
+[[tool.mypy.overrides]]
+module = ["aiokafka", "aiokafka.*"]
+follow_untyped_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

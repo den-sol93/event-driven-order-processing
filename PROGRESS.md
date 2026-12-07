@@ -31,3 +31,37 @@
 **Коммит.** `docs: refine coding agent instructions` в локальной ветке `feature/mvp-000-agents`.
 
 **Следующий шаг.** MVP-010 остаётся следующей инженерной задачей.
+
+## MVP-010 · 2026-12-07 · выполнено
+
+**Результат.** Коммит `083b3fa` с AGENTS.md интегрирован в `main` через fast-forward, убран дублирующий заголовок. Замечания ревью отражены в плане и ADR. Собран стенд с двумя PostgreSQL 18.7, Kafka 4.4.0 в KRaft и отдельными томами. Проверенные зависимости закреплены в uv.lock. Для MVP выбран один uv-проект с тремя прикладными пакетами под `src/`. Aider с текущей Qwen подготовил Compose и проверку PostgreSQL. Codex исправил параметры конфигурации, код теста и окончания строк после ревью.
+
+**Файлы.** AGENTS.md, README.md, ROADMAP.md, ARCHITECTURE.md, PROGRESS.md, ADR-0002–0004, compose.yaml, pyproject.toml, uv.lock, integration_tests/ и .github/workflows/checks.yml.
+
+**Проверки.**
+
+- Windows и Linux x86_64 с CPython 3.15.2: установка по lock-файлу, проверка lock, Alembic CLI, асинхронное подключение к обеим PostgreSQL, публикация в Kafka, ручной commit и чтение со следующего доступного смещения.
+- Windows: Ruff check, Ruff format, строгий mypy и 1 базовый тест pytest прошли. Четыре интеграционных теста прошли через Testcontainers, включая повторное создание топиков и сохранение записи и группового смещения после полного пересоздания контейнера Kafka. На Linux клиентские пробы выполнены внутри сети стенда.
+- Kafka CLI подтвердил кластер KRaft с одним контроллером, выключенное автосоздание топиков, `min.insync.replicas=1` и retention сообщений и смещений 7 суток. Одноразовые стенды остановлены, их тестовые тома удалены.
+- В CI настроен Linux-запуск тестов инфраструктуры. Первый запуск GitHub Actions зависит от разрешения на подключение репозитория и публикацию.
+- Холодный старт Order Service с недоступной Kafka, сбои consumer после PostgreSQL commit и порог прикладного покрытия остаются критериями реализации своих задач по ROADMAP.md.
+
+**Коммит.** `feat: verify kafka and postgres infrastructure` в локальной ветке `feature/mvp-010-infrastructure`.
+
+**Следующий шаг.** MVP-020 — добавить контракты v1 и включить фактическую проверку 100% покрытия строк и ветвлений прикладных пакетов в общей команде и CI.
+
+## MVP-010.1 · 2026-12-07 · подключение GitHub
+
+**Результат.** Создан [закрытый репозиторий](https://github.com/den-sol93/event-driven-order-processing), настроен origin, отправлены `main` и `feature/mvp-010-infrastructure`. Из feature-ветки открыт [PR №1](https://github.com/den-sol93/event-driven-order-processing/pull/1) с объёмом изменений, результатами локальных проверок и критериями приёмки.
+
+**Файлы.** .github/workflows/checks.yml и PROGRESS.md.
+
+**Проверки.**
+
+- Перед отправкой Gitleaks проверил три коммита, секретов не обнаружил. Отдельная проверка отслеживаемых файлов и деревьев коммитов не обнаружила приватных путей или файлов Aider. Совпадение по паролю проверено вручную: значение берётся из роли локального интеграционного теста.
+- [Первый запуск main](https://github.com/den-sol93/event-driven-order-processing/actions/runs/47898790720) и [первый запуск PR](https://github.com/den-sol93/event-driven-order-processing/actions/runs/47898799950) прошли на Windows и Ubuntu. В PR успешно выполнен и шаг интеграционных тестов на Ubuntu.
+- Первый запуск показал, что закреплённый setup-uv игнорирует параметр `python-version-file`. В PR добавлен явный шаг `uv python install`, который использует `.python-version`. Локально подтверждены Python 3.15.2, проверка lock-файла, Ruff, mypy и pytest. Результаты последнего запуска доступны в [Checks PR №1](https://github.com/den-sol93/event-driven-order-processing/pull/1/checks).
+
+**Коммит.** `ci: install pinned Python and record GitHub checks` в `feature/mvp-010-infrastructure`.
+
+**Следующий шаг.** PR открыт и ожидает решения владельца о слиянии. Следующая инженерная задача — MVP-020.

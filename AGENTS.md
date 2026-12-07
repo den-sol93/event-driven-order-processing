@@ -1,4 +1,3 @@
-# Правила работы над проектом
 # AGENTS.md
 
 Event-driven Order Processing System исследует надёжную доставку событий между Order Service и Payment Service, транзакционность и восстановление после отказов.
