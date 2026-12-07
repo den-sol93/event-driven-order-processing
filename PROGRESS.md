@@ -19,3 +19,15 @@
 **Коммит.** `chore: bootstrap order processing project` в локальной `main`.
 
 **Следующий шаг.** MVP-010 — проверить Python 3.15 с асинхронными адаптерами PostgreSQL и Kafka, поднять реальную инфраструктуру и зафиксировать совместимые версии.
+
+## MVP-000.1 · 2026-12-07 · выполнено
+
+**Результат.** Переработан AGENTS.md по семи публичным источникам и правилам эксперимента ai-test-aider. Уточнены границы постоянных правил, инженерные требования и порядок работы Codex с Aider. Команды установки и проверки сверены с GitHub Actions.
+
+**Файлы.** AGENTS.md и PROGRESS.md.
+
+**Проверки.** На Windows прошли `uv sync --locked`, `uv lock --check`, `scripts/verify.py` через команду CI (Ruff check, Ruff format, mypy и 1 тест pytest), проверка ссылок AGENTS.md и `git diff --check`.
+
+**Коммит.** `docs: refine coding agent instructions` в локальной ветке `feature/mvp-000-agents`.
+
+**Следующий шаг.** MVP-010 остаётся следующей инженерной задачей.
