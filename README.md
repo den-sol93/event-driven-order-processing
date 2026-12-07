@@ -2,7 +2,7 @@
 
 Выпускной проект курса Python Developer Professional OTUS. Система принимает заказы, асинхронно имитирует оплату и возвращает итоговый статус. Проект исследует, как транзакции PostgreSQL, Transactional Outbox и Idempotent Consumer позволяют пережить недоступность Kafka и повторную доставку событий.
 
-На текущем этапе готовы проектная документация и инструменты проверки. API, обработчики и контейнерный сценарий запуска появятся по [дорожной карте](ROADMAP.md).
+На текущем этапе готовы проектная документация, инструменты проверки и локальный стенд из PostgreSQL и Kafka. API и обработчики появятся по [дорожной карте](ROADMAP.md).
 
 ## Как устроен MVP
 
@@ -15,7 +15,7 @@
 
 ## Локальная настройка
 
-Для текущих проверок нужны Git, uv и Python из `.python-version`. Команды одинаковы в PowerShell 7 и Linux. Для будущих интеграционных проверок понадобятся работающий Docker Engine с Linux-контейнерами и Docker Compose.
+Для базовых проверок нужны Git, uv и Python из `.python-version`. Команды одинаковы в PowerShell 7 и Linux. Для интеграционных проверок нужны Docker Engine с Linux-контейнерами и Docker Compose.
 
 ```text
 uv python install
@@ -25,6 +25,23 @@ uv run --no-sync --offline --no-python-downloads python scripts/verify.py
 ```
 
 Скрипт запускает Ruff check, Ruff format, строгий mypy и pytest. Сейчас pytest проверяет правила текстовых файлов. Порог покрытия строк и ветвей 100% задан в конфигурации и войдёт в обязательный запуск проверок одновременно с первым прикладным модулем (MVP-020).
+
+### Инфраструктурный стенд
+
+```text
+docker compose up -d --wait
+docker compose run --rm kafka-init
+docker compose ps
+docker compose down
+```
+
+Стенд публикует порты только на loopback. По умолчанию Orders DB доступна на порту 25432, Payments DB — 25433, Kafka — 19092. Порты можно задать переменными `ORDERS_DB_PORT`, `PAYMENTS_DB_PORT` и `KAFKA_PORT`. Учётные данные PostgreSQL заданы в Compose для локального стенда. Команда `down` сохраняет именованные тома.
+
+Интеграционные тесты создают отдельный стенд через Testcontainers и удаляют его после завершения. Проверяются SQLAlchemy Async, топики, сообщения и групповое смещение Kafka после пересоздания контейнера.
+
+```text
+uv run --no-sync --offline --no-python-downloads python -m pytest -q integration_tests
+```
 
 ### Локальные настройки Aider и сервисов
 
@@ -41,4 +58,4 @@ aider --config (Join-Path $env:ORDER_PROJECT_AI_DIR 'aider-order.conf.yml') --mo
 
 ## Разработка
 
-Создавай короткоживущую feature-ветку для задачи из дорожной карты. Указывай ID, фактические проверки и связанные ADR в PR. GitHub Actions настроен для запуска базовых проверок на Windows и Linux после подключения GitHub.
+Создавай короткоживущую feature-ветку для задачи из дорожной карты. Указывай ID, фактические проверки и связанные ADR в PR. После подключения GitHub workflow запускает базовые проверки на Windows и Linux и интеграционные проверки стенда на Linux.
