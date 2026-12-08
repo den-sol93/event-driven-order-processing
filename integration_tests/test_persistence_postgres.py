@@ -4,25 +4,23 @@ import asyncio
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from conftest import migrated_database
 from psycopg.errors import CheckViolation, UniqueViolation
 from sqlalchemy import URL, Table, create_engine, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
-from sqlalchemy.schema import CreateSchema, DropSchema
 from testcontainers.compose import DockerCompose
 
 from order_service import persistence as orders
 from payment_service import persistence as payments
 
-ROOT = Path(__file__).resolve().parents[1]
 type DatabaseFactory = Callable[
     [URL], tuple[AsyncEngine, async_sessionmaker[AsyncSession]]
 ]
@@ -43,47 +41,17 @@ def database(
     stand: DockerCompose, request: pytest.FixtureRequest
 ) -> Iterator[DatabaseCase]:
     role = cast(str, request.param)
-    port = stand.get_service_port(f"{role}-db", 5432)
-    assert port is not None
-    url = URL.create(
-        "postgresql+psycopg",
-        username=role,
-        password=role,
-        host="127.0.0.1",
-        port=port,
-        database=role,
-    )
     module = orders if role == "orders" else payments
     entity = orders.orders if role == "orders" else payments.payments
-    directory = "order" if role == "orders" else "payment"
-    config = Config(str(ROOT / "migrations" / directory / "alembic.ini"))
-
-    schema = f"test_{uuid4().hex}"
-    schema_url = url.update_query_dict({"options": f"-csearch_path={schema}"})
-    admin = create_engine(url, poolclass=NullPool, connect_args={"connect_timeout": 5})
-    try:
-        with admin.begin() as connection:
-            connection.execute(CreateSchema(schema))
-        try:
-            with pytest.MonkeyPatch.context() as env:
-                env.setenv(
-                    f"{role.upper()}_DATABASE_URL",
-                    schema_url.render_as_string(hide_password=False),
-                )
-                command.upgrade(config, "head")
-                yield DatabaseCase(
-                    schema_url,
-                    config,
-                    entity,
-                    module.outbox,
-                    module.processed_events,
-                    module.create_database,
-                )
-        finally:
-            with admin.begin() as connection:
-                connection.execute(DropSchema(schema, cascade=True))
-    finally:
-        admin.dispose()
+    with migrated_database(stand, role) as (url, config):
+        yield DatabaseCase(
+            url,
+            config,
+            entity,
+            module.outbox,
+            module.processed_events,
+            module.create_database,
+        )
 
 
 def test_migrations_match_the_service_metadata(database: DatabaseCase) -> None:

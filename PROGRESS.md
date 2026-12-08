@@ -116,8 +116,24 @@
 
 **Файлы.** integration_tests/test_kafka.py, integration_tests/test_persistence_postgres.py, ROADMAP.md и PROGRESS.md.
 
-**Проверки.** Ruff check, Ruff format, mypy и 27 базовых тестов прошли с покрытием 100% строк и ветвлений. Все 32 интеграционных случая прошли в обратном порядке на одном Compose-стенде. Qwen через Aider изолировала Kafka smoke и подготовила черновик теста отмены. Codex заменил ожидание по времени синхронизацией по завершённым SQL-записям. Статус удалённой проверки доступен в [Checks PR №3](https://github.com/den-sol93/event-driven-order-processing/pull/3/checks).
+**Проверки.** Ruff check, Ruff format, mypy и 27 базовых тестов прошли с покрытием 100% строк и ветвлений. Все 32 интеграционных случая прошли в обратном порядке на одном Compose-стенде. Qwen через Aider изолировала Kafka smoke и подготовила черновик теста отмены. Codex заменил ожидание по времени синхронизацией по завершённым SQL-записям. [GitHub Actions](https://github.com/den-sol93/event-driven-order-processing/actions/runs/47948054143) прошёл для последнего HEAD `a3635b1` на Windows и Ubuntu, включая интеграции на Ubuntu.
 
-**Коммит.** `test: harden persistence integration coverage` в существующей ветке `feature/mvp-030-persistence`.
+**Коммит.** `a3635b1` (`test: harden persistence integration coverage`). [PR №3](https://github.com/den-sol93/event-driven-order-processing/pull/3) объединён merge-коммитом `3e45c7d`. Локальная `main` синхронизирована, история сохранена.
 
-**Следующий шаг.** Ревью обновлённого PR №3 и решение владельца о слиянии.
+**Следующий шаг.** MVP-040 в ветке `feature/mvp-040-order-service`.
+
+## MVP-040 · 2026-12-09 · реализовано
+
+**Результат.** Order Service принимает `POST /orders` и возвращает `201` со статусом `pending_payment` после успешного коммита. `GET /orders/{order_id}` читает сохранённое состояние или возвращает `404`. HTTP-адаптер строго валидирует тело запроса и UUID. Прикладной сценарий генерирует `order_id`, `correlation_id` и `event_id`. PostgreSQL сохраняет заказ и конверт `order.created` в одной транзакции. Для запуска, readiness и записи заказа достаточно Orders DB.
+
+**Файлы.** `src/order_service/{application,repository,http,main}.py`, `tests/test_order_service.py`, `integration_tests/{conftest,test_order_api,test_persistence_postgres}.py`, `pyproject.toml`, `uv.lock`, README.md, ARCHITECTURE.md и PROGRESS.md.
+
+**Проверки.**
+
+- Qwen через Aider подготовила прикладной модуль и адаптер PostgreSQL двумя отдельными задачами. После ревью Codex исправил UTC, типы и границы коммита, подключил HTTP и написал проверки.
+- На Windows с Python 3.15.2 прошли `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy и 51 тест pytest. Покрыты 168 из 168 строк и 8 из 8 ветвлений.
+- Все 36 интеграционных тестов прошли на реальных PostgreSQL и Kafka. Новый набор использует отдельный Compose-стенд только с Orders DB. Подтверждены чтение заказа и outbox отдельным соединением после `201`, откат при отказе вставки в outbox и при ошибке на коммите, а также завершение запроса в работе при остановке Uvicorn.
+
+**Коммит.** `feat: implement transactional order creation and lookup` в ветке `feature/mvp-040-order-service`. Результаты CI доступны в [Checks PR №4](https://github.com/den-sol93/event-driven-order-processing/pull/4/checks).
+
+**Следующий шаг.** Принять MVP-040 после ревью и проверки CI. Следующая задача дорожной карты — MVP-050, публикация outbox.
