@@ -14,8 +14,12 @@ dependencies = [
     "uvicorn>=0.55,<1",
 ]
 
+[project.scripts]
+order-service = "order_service.main:main"
+
 [dependency-groups]
 dev = [
+    "httpx2>=2,<3",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

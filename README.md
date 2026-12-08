@@ -2,7 +2,7 @@
 
 Выпускной проект курса Python Developer Professional OTUS. Система принимает заказы, асинхронно имитирует оплату и возвращает итоговый статус. Проект исследует, как транзакции PostgreSQL, Transactional Outbox и Idempotent Consumer позволяют пережить недоступность Kafka и повторную доставку событий.
 
-На текущем этапе готовы проектная документация, инструменты проверки, стенд PostgreSQL и Kafka, [контракты событий v1](docs/event-contracts-v1.md) и схемы обеих БД. API и обработчики появятся по [дорожной карте](ROADMAP.md).
+На текущем этапе готовы стенд PostgreSQL и Kafka, [контракты событий v1](docs/event-contracts-v1.md), схемы обеих БД и HTTP API заказов. Дальнейшие этапы описаны в [дорожной карте](ROADMAP.md).
 
 ## Как устроен MVP
 
@@ -51,6 +51,20 @@ uv run --no-sync --offline --no-python-downloads python -m pytest -q integration
 uv run --no-sync alembic -c migrations/order/alembic.ini upgrade head
 uv run --no-sync alembic -c migrations/payment/alembic.ini upgrade head
 ```
+
+### Запуск Order Service
+
+Подними только Orders DB, задай `ORDERS_DATABASE_URL` и примени её миграции. Для стандартного локального Compose URL имеет вид `postgresql+psycopg://orders:orders@127.0.0.1:25432/orders`.
+
+```text
+docker compose up -d --wait orders-db
+uv run --no-sync alembic -c migrations/order/alembic.ini upgrade head
+uv run --no-sync order-service
+```
+
+Сервис слушает `127.0.0.1:8000`. `GET /ready` проверяет доступность Orders DB. `POST /orders` принимает, например, `{"amount_minor":1250,"currency":"RUB"}`. Сумма задаётся целым числом от 1 до 2⁶³−1 в минимальных денежных единицах, допустимые валюты — `RUB`, `USD` и `EUR`. Ответ `201` содержит `order_id`, `correlation_id`, сумму, валюту, статус `pending_payment` и время создания. `GET /orders/{order_id}` возвращает эти поля по UUID или отвечает `404`. Ошибки валидации возвращают `422`.
+
+Для старта и записи заказов достаточно PostgreSQL. `order.created` сохраняется в outbox, а доставка в Kafka относится к MVP-050.
 
 ### Локальные настройки Aider и сервисов
 
