@@ -10,7 +10,10 @@ from order_service.http import create_app
 
 
 def main() -> None:
-    app = create_app(make_url(os.environ["ORDERS_DATABASE_URL"]))
+    app = create_app(
+        make_url(os.environ["ORDERS_DATABASE_URL"]),
+        os.environ.get("KAFKA_BOOTSTRAP_SERVERS"),
+    )
     server = Server(
         Config(
             app,

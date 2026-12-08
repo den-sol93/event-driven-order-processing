@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
@@ -168,6 +169,7 @@ def test_startup_error_disposes_engine(
 
 def test_console_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORDERS_DATABASE_URL", "postgresql+psycopg://localhost/orders")
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker:9092")
     app_factory = MagicMock()
     server = MagicMock()
 
@@ -179,5 +181,33 @@ def test_console_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "Server", server)
     main.main()
     assert app_factory.call_args.args[0].database == "orders"
+    assert app_factory.call_args.args[1] == "broker:9092"
     assert server.call_args.args[0].app is app_factory.return_value
     server.return_value.serve.assert_awaited_once()
+
+
+def test_shutdown_stops_publisher_before_disposing_database(
+    database: tuple[MagicMock, AsyncMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, _, _ = database
+    started, stopped = Event(), Event()
+
+    async def publish(*_: object) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    def dispose() -> None:
+        assert stopped.is_set()
+
+    engine.dispose.side_effect = dispose
+    worker = AsyncMock(side_effect=publish)
+    monkeypatch.setattr(http, "run_publisher", worker)
+    with TestClient(http.create_app(DB_URL, "broker:9092")) as client:
+        assert started.wait(timeout=5)
+        assert client.get("/ready").status_code == 200
+    worker.assert_awaited_once()
+    engine.dispose.assert_awaited_once()
