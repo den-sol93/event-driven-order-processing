@@ -9,6 +9,8 @@ from uuid import UUID
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_CLEANUP_TIMEOUT = 2.0
+
 
 class PublishUnavailable(Exception):
     """The broker did not confirm delivery and the event can be retried."""
@@ -44,12 +46,17 @@ class PublishPolicy:
     idle_seconds: float = 0.25
     retry_min: int = 1
     retry_max: int = 30
+    cleanup_timeout: float = DEFAULT_CLEANUP_TIMEOUT
 
     def __post_init__(self) -> None:
-        if not 0 < self.publish_timeout < self.lease_seconds < inf:
-            raise ValueError(
-                "publication timeout must be positive and below a finite lease"
-            )
+        if not 0 < self.publish_timeout:
+            raise ValueError("publish timeout must be positive")
+        if not 0 < self.cleanup_timeout:
+            raise ValueError("cleanup timeout must be positive")
+        if not 0 < self.lease_seconds < inf:
+            raise ValueError("lease must be positive and finite")
+        if not self.publish_timeout + self.cleanup_timeout < self.lease_seconds:
+            raise ValueError("publish_timeout + cleanup_timeout must be below lease")
         if not 0 < self.idle_seconds < inf:
             raise ValueError("idle interval must be positive and finite")
         if not 0 < self.retry_min <= self.retry_max:

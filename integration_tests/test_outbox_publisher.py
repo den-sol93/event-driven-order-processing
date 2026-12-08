@@ -44,6 +44,28 @@ def role() -> str:
 
 
 @pytest.fixture
+def warmup_topic(stand: DockerCompose) -> str:
+    topic = f"outbox-timeout-{uuid4().hex}"
+    run_compose(
+        stand,
+        "exec",
+        "-T",
+        "kafka",
+        "/opt/kafka/bin/kafka-topics.sh",
+        "--bootstrap-server",
+        "kafka:29092",
+        "--create",
+        "--topic",
+        topic,
+        "--partitions",
+        "1",
+        "--replication-factor",
+        "1",
+    )
+    return topic
+
+
+@pytest.fixture
 def case(stand: DockerCompose, role: str) -> Iterator[Case]:
     port = stand.get_service_port("kafka", 9092)
     assert port is not None
@@ -78,7 +100,12 @@ def new_event(role: str = "orders") -> Event:
 
 
 async def insert_event(
-    engine: AsyncEngine, table: Table, event: Event, position: int = 0
+    engine: AsyncEngine,
+    table: Table,
+    event: Event,
+    position: int = 0,
+    *,
+    topic: str | None = None,
 ) -> bytes:
     # Keep a noncanonical but valid encoding to detect accidental reserialization.
     payload = b" " + encode_event(event) + b"\n"
@@ -87,7 +114,7 @@ async def insert_event(
             table.insert().values(
                 event_id=event.event_id,
                 order_id=event.order_id,
-                topic=event_topic(event),
+                topic=topic if topic is not None else event_topic(event),
                 payload=payload,
                 next_attempt_at=datetime(2020, 1, 1, tzinfo=UTC)
                 + timedelta(seconds=position),
@@ -112,10 +139,15 @@ async def live_sender(address: str) -> AsyncIterator[KafkaSender]:
 
 
 async def received(
-    address: str, event: Event, payload: bytes, count: int = 1
+    address: str,
+    event: Event,
+    payload: bytes,
+    count: int = 1,
+    *,
+    topic: str | None = None,
 ) -> list[ConsumerRecord[bytes, bytes]]:
     consumer = AIOKafkaConsumer(  # type: ignore[no-untyped-call]
-        event_topic(event),
+        topic if topic is not None else event_topic(event),
         bootstrap_servers=address,
         group_id=None,
         auto_offset_reset="earliest",
@@ -241,14 +273,16 @@ def test_publishers_skip_locked_rows_and_release_transaction_before_send(
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "timeout"])
-def test_retry_preserves_original_event(case: Case, failure: str) -> None:
+def test_retry_preserves_original_event(
+    case: Case, failure: str, warmup_topic: str
+) -> None:
     async def check() -> None:
         engine, sessions = orders.create_database(case.url)
         event = new_event()
         store = PostgresOutbox(sessions, case.table)
         policy = PublishPolicy(retry_min=8, retry_max=10, publish_timeout=2)
         try:
-            payload = await insert_event(engine, case.table, event)
+            payload = await insert_event(engine, case.table, event, topic=warmup_topic)
             async with asyncio.timeout(20), live_sender(case.address) as healthy:
                 if failure == "unavailable":
                     with socket.socket() as offline:
@@ -260,7 +294,7 @@ def test_retry_preserves_original_event(case: Case, failure: str) -> None:
                             ).publish_once()
                     deliveries = 1
                 else:
-                    await healthy.send(event_topic(event), b"warmup", b"warmup")
+                    await healthy.send(warmup_topic, b"warmup", b"warmup")
                     paused = PausedSender(healthy, after_ack=True)
                     assert await OutboxPublisher(store, paused, policy).publish_once()
                     assert paused.reached.is_set()
@@ -289,7 +323,9 @@ def test_retry_preserves_original_event(case: Case, failure: str) -> None:
                         .values(next_attempt_at=func.statement_timestamp())
                     )
                 assert await OutboxPublisher(store, healthy, policy).publish_once()
-                records = await received(case.address, event, payload, deliveries)
+                records = await received(
+                    case.address, event, payload, deliveries, topic=warmup_topic
+                )
                 assert records[-1].partition == records[0].partition
                 assert records[-1].offset >= records[0].offset + deliveries - 1
                 entry = await read_entry(engine, case.table, event.event_id)
@@ -301,16 +337,19 @@ def test_retry_preserves_original_event(case: Case, failure: str) -> None:
 
 
 def test_real_broker_timeout_and_recovery(
-    case: Case, stand: DockerCompose, caplog: pytest.LogCaptureFixture
+    case: Case,
+    stand: DockerCompose,
+    caplog: pytest.LogCaptureFixture,
+    warmup_topic: str,
 ) -> None:
     async def check() -> None:
         engine, sessions = orders.create_database(case.url)
         event = new_event()
         store = PostgresOutbox(sessions, case.table)
         try:
-            payload = await insert_event(engine, case.table, event)
+            payload = await insert_event(engine, case.table, event, topic=warmup_topic)
             async with asyncio.timeout(25), live_sender(case.address) as sender:
-                await sender.send(event_topic(event), b"warmup", b"warmup")
+                await sender.send(warmup_topic, b"warmup", b"warmup")
                 run_compose(stand, "pause", "kafka")
                 try:
                     worker = OutboxPublisher(
@@ -320,6 +359,10 @@ def test_real_broker_timeout_and_recovery(
                     assert any(
                         getattr(record, "reason", None) == "TimeoutError"
                         for record in caplog.records
+                    )
+                    assert (
+                        "Kafka producer stop did not complete, forcing close"
+                        in caplog.messages
                     )
                     entry = await read_entry(engine, case.table, event.event_id)
                     assert entry.attempts == 1
@@ -340,10 +383,32 @@ def test_real_broker_timeout_and_recovery(
                 assert await OutboxPublisher(
                     store, sender, PublishPolicy()
                 ).publish_once()
-                await received(case.address, event, payload)
+                await received(case.address, event, payload, topic=warmup_topic)
                 assert (
                     await read_entry(engine, case.table, event.event_id)
                 ).published_at
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
+
+
+def test_expired_lease_rejects_both_updates_before_reclaim(case: Case) -> None:
+    async def check() -> None:
+        engine, sessions = orders.create_database(case.url)
+        store = PostgresOutbox(sessions, case.table)
+        event = new_event()
+        try:
+            async with asyncio.timeout(10):
+                await insert_event(engine, case.table, event)
+                claim = await store.claim(PublishPolicy().lease_seconds)
+                assert claim is not None
+                await expire_lease(engine, case.table, event.event_id)
+                expired = await read_entry(engine, case.table, event.event_id)
+                assert expired.lease_token == claim.lease_token
+                assert not await store.mark_published(claim)
+                assert not await store.reschedule(claim, 1)
+                assert await read_entry(engine, case.table, event.event_id) == expired
         finally:
             await engine.dispose()
 
