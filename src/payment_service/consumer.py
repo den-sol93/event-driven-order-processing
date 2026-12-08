@@ -16,6 +16,8 @@ from event_contracts.codec import ORDERS_TOPIC, decode_event, event_key
 from event_contracts.schemas import Event, OrderCreated
 from payment_service.application import OrderRequest
 
+CONSUMER_STOP_TIMEOUT = 5.0
+OFFSET_COMMIT_TIMEOUT = 5.0
 PAYMENT_GROUP = "payment-service.v1"
 logger = logging.getLogger(__name__)
 
@@ -32,9 +34,14 @@ class OwnershipLost(Exception):
     """The record no longer belongs to the assignment under which it was read."""
 
 
+class ConsumerShutdownError(RuntimeError):
+    """The Kafka consumer did not complete its local shutdown."""
+
+
 class Assignment(ConsumerRebalanceListener):
     def __init__(self, readiness: ConsumerReadiness) -> None:
         self.readiness = readiness
+        self._retired = False
         self.epoch = object()
         self.partitions: set[TopicPartition] = set()
         self.pending_commit: asyncio.Task[KafkaError | TimeoutError | None] | None = (
@@ -46,13 +53,20 @@ class Assignment(ConsumerRebalanceListener):
         self.partitions.clear()
         self.readiness.ready = False
         if self.pending_commit is not None:
-            # Stop the driver's commit retry loop before it can join a new generation.
+            # Cancel retries. A shielded request already built by aiokafka
+            # carries its original generation and is fenced by the broker.
             self.pending_commit.cancel()
 
     def on_partitions_assigned(self, assigned: Collection[TopicPartition]) -> None:
+        if self._retired:
+            return
         self.epoch = object()
         self.partitions = set(assigned)
         self.readiness.ready = True
+
+    def retire(self) -> None:
+        self._retired = True
+        self.on_partitions_revoked(self.partitions)
 
     def require(self, partition: TopicPartition, epoch: object) -> None:
         if self.epoch is not epoch or partition not in self.partitions:
@@ -182,11 +196,47 @@ class PaymentConsumer:
         self, partition: TopicPartition, offset: int
     ) -> KafkaError | TimeoutError | None:
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(OFFSET_COMMIT_TIMEOUT):
                 await self.consumer.commit({partition: offset})  # type: ignore[no-untyped-call]
         except (KafkaError, TimeoutError) as error:
             return error
         return None
+
+
+def _observe_late_stop(stop: asyncio.Task[None]) -> None:
+    if not stop.cancelled():
+        stop.exception()
+
+
+async def _stop_consumer(
+    consumer: AIOKafkaConsumer, cancellation: asyncio.CancelledError | None
+) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + CONSUMER_STOP_TIMEOUT
+    stop = asyncio.create_task(consumer.stop())  # type: ignore[no-untyped-call]
+    try:
+        # Waiting separately keeps the deadline even if stop suppresses cancellation.
+        while True:
+            try:
+                await asyncio.wait((stop,), timeout=max(0.0, deadline - loop.time()))
+                break
+            except asyncio.CancelledError as error:
+                cancellation = error
+        if not stop.done():
+            stop.add_done_callback(_observe_late_stop)
+            stop.cancel()
+            raise ConsumerShutdownError("Kafka consumer stop timed out")
+        try:
+            stop.result()
+        except (Exception, asyncio.CancelledError) as error:
+            raise ConsumerShutdownError("Kafka consumer stop failed") from error
+    except ConsumerShutdownError:
+        if cancellation is not None:
+            logger.exception("Kafka consumer stop failed during cancellation")
+        raise
+    finally:
+        if cancellation is not None:
+            raise cancellation
 
 
 async def run_consumer(
@@ -195,25 +245,21 @@ async def run_consumer(
     while True:
         consumer = create_consumer(address)
         session = PaymentConsumer(consumer, process, readiness)
+        cancellation = None
         try:
             await consumer.start()  # type: ignore[no-untyped-call]
             while True:
                 await session.consume_one()
+        except asyncio.CancelledError as error:
+            cancellation = error
+            raise
         except (KafkaError, SQLAlchemyError, TimeoutError, OwnershipLost) as error:
-            logger.warning(
-                "Payment consumer will rejoin from the confirmed position",
-                extra={"reason": type(error).__name__},
-            )
+            reason = type(error).__name__
         finally:
-            readiness.ready = False
-            try:
-                async with asyncio.timeout(5):
-                    await consumer.stop()  # type: ignore[no-untyped-call]
-            except (KafkaError, TimeoutError) as error:
-                logger.warning(
-                    "Payment consumer stop failed",
-                    extra={"reason": type(error).__name__},
-                )
-            finally:
-                readiness.ready = False
+            session.assignment.retire()
+            await _stop_consumer(consumer, cancellation)
+        logger.warning(
+            "Payment consumer will rejoin from the confirmed position",
+            extra={"reason": reason},
+        )
         await asyncio.sleep(0.25)

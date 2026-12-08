@@ -10,7 +10,13 @@ from uuid import UUID, uuid4
 
 import pytest
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
-from aiokafka.errors import KafkaConnectionError
+from aiokafka.errors import (
+    IllegalGenerationError,
+    KafkaConnectionError,
+    RebalanceInProgressError,
+    UnknownMemberIdError,
+)
+from aiokafka.protocol.commit import OffsetCommitRequest
 from aiokafka.structs import RecordMetadata
 from conftest import migrated_database, run_compose
 from sqlalchemy import URL, select
@@ -28,6 +34,7 @@ from event_contracts.schemas import (
 from outbox_publisher.application import OutboxPublisher, PublishPolicy
 from outbox_publisher.kafka import KafkaSender
 from outbox_publisher.postgres import PostgresOutbox
+from payment_service import consumer as consumer_module
 from payment_service.application import OrderRequest, PaymentService, PaymentTransaction
 from payment_service.consumer import (
     PAYMENT_GROUP,
@@ -423,6 +430,75 @@ def test_partition_revocation_leaves_committed_payment_for_replay(case: Case) ->
                                 == record.offset + 1
                             )
                         assert await counts(engine) == (1, 1, 1)
+
+    asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
+
+
+def test_rebalance_during_driver_commit_fences_inflight_request(case: Case) -> None:
+    async def check() -> None:
+        async with asyncio.timeout(35), database(case) as (engine, sessions):
+            service = service_for(sessions)
+            partition = TopicPartition(case.topic, 0)
+            async with producer(case) as sender:
+                record = await send_order(sender, case, new_order())
+            request_ready, release = asyncio.Event(), asyncio.Event()
+            inflight: list[asyncio.Task[object]] = []
+
+            async with connected(case, service.process, client_id="z-original") as old:
+                # Inject the delay after aiokafka builds its generation-bound
+                # request, inside the driver's own shielded commit attempt.
+                coordinator = getattr(old.consumer, "_coordinator")
+                send_request = coordinator._send_req
+
+                async def hold_commit(request: object) -> object:
+                    if isinstance(request, OffsetCommitRequest):
+                        task = asyncio.current_task()
+                        assert task is not None
+                        inflight.append(task)
+                        request_ready.set()
+                        await release.wait()
+                    response: object = await send_request(request)
+                    return response
+
+                async def consume_until_revoked() -> None:
+                    with pytest.raises(OwnershipLost):
+                        await old.consume_one()
+
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(coordinator, "_send_req", hold_commit)
+                    patch.setattr(consumer_module, "OFFSET_COMMIT_TIMEOUT", 20.0)
+                    try:
+                        async with asyncio.TaskGroup() as tasks:
+                            consuming = tasks.create_task(consume_until_revoked())
+                            await request_ready.wait()
+                            assert await counts(engine) == (1, 1, 1)
+                            async with connected(
+                                case, service.process, client_id="a-replacement"
+                            ) as new:
+                                assert partition in new.assignment.partitions
+                                await consuming
+                                assert len(inflight) == 1 and not inflight[0].done()
+                                release.set()
+                                (rejected,) = await asyncio.gather(
+                                    *inflight, return_exceptions=True
+                                )
+                                assert isinstance(
+                                    rejected,
+                                    (
+                                        IllegalGenerationError,
+                                        RebalanceInProgressError,
+                                        UnknownMemberIdError,
+                                    ),
+                                )
+                                assert len(inflight) == 1
+                                assert await confirmed(new.consumer, partition) is None
+                    finally:
+                        release.set()
+                        await asyncio.gather(*inflight, return_exceptions=True)
+            async with connected(case, service.process) as replay:
+                await replay.consume_one()
+                assert await confirmed(replay.consumer, partition) == record.offset + 1
+                assert await counts(engine) == (1, 1, 1)
 
     asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
 
