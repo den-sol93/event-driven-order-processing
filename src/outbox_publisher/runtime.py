@@ -11,10 +11,9 @@ from outbox_publisher.postgres import PostgresOutbox
 async def run_publisher(
     sessions: async_sessionmaker[AsyncSession], outbox: Table, bootstrap_servers: str
 ) -> None:
-    sender = KafkaSender(bootstrap_servers)
-    publisher = OutboxPublisher(
-        PostgresOutbox(sessions, outbox), sender, PublishPolicy()
-    )
+    policy = PublishPolicy()
+    sender = KafkaSender(bootstrap_servers, cleanup_timeout=policy.cleanup_timeout)
+    publisher = OutboxPublisher(PostgresOutbox(sessions, outbox), sender, policy)
     try:
         await publisher.run()
     finally:

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -59,6 +60,10 @@ def message() -> OutboxMessage:
         {"lease_seconds": float("inf")},
         {"publish_timeout": 0.0},
         {"publish_timeout": 30.0},
+        {"cleanup_timeout": 0.0},
+        {"cleanup_timeout": float("nan")},
+        {"cleanup_timeout": float("inf")},
+        {"lease_seconds": 7.0},
         {"idle_seconds": float("nan")},
         {"retry_min": 0},
         {"retry_min": 3, "retry_max": 2},
@@ -167,6 +172,7 @@ def producer(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     transport.send_and_wait = AsyncMock()
     transport.stop = AsyncMock()
     transport._sender.close = AsyncMock()
+    transport.client.close = AsyncMock()
     constructor = MagicMock(return_value=transport)
     monkeypatch.setattr(kafka, "AIOKafkaProducer", constructor)
     return constructor
@@ -214,13 +220,12 @@ async def test_kafka_error_handling(
     with pytest.raises(expected):
         await sender.send("topic", b"key", b"payload")
     if expected is MessageSizeTooLargeError:
-        transport._sender.close.assert_not_awaited()
-        transport._message_accumulator.fail_all.assert_not_called()
         transport.stop.assert_not_awaited()
     else:
-        transport._sender.close.assert_awaited_once()
-        transport._message_accumulator.fail_all.assert_called_once()
         transport.stop.assert_awaited_once()
+    transport._sender.close.assert_not_awaited()
+    transport._message_accumulator.fail_all.assert_not_called()
+    transport.client.close.assert_not_awaited()
     await sender.close()
     transport.stop.assert_awaited_once()
 
@@ -230,6 +235,126 @@ async def test_kafka_constructor_unavailability(producer: MagicMock) -> None:
     producer.side_effect = KafkaConnectionError
     with pytest.raises(PublishUnavailable):
         await kafka.KafkaSender("broker:9092").send("topic", b"key", b"payload")
+
+
+@pytest.mark.parametrize("cleanup_timeout", [0.0, float("inf"), float("nan")])
+def test_kafka_rejects_unbounded_cleanup(cleanup_timeout: float) -> None:
+    with pytest.raises(ValueError):
+        kafka.KafkaSender("broker:9092", cleanup_timeout=cleanup_timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broker_available", [True, False])
+async def test_hanging_kafka_cleanup_keeps_retry_and_leaves_no_tasks(
+    producer: MagicMock, message: OutboxMessage, broker_available: bool
+) -> None:
+    transport = producer.return_value
+    flush_ready = asyncio.Event()
+    flushed: list[asyncio.Task[bool]] = []
+    finished: list[str] = []
+
+    async def hang(phase: str) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.append(phase)
+
+    async def stop() -> None:
+        # aiokafka stop starts a flush and waits without owning its cancellation.
+        flushed.append(asyncio.create_task(flush_ready.wait()))
+        try:
+            await asyncio.wait(flushed)
+        finally:
+            finished.append("producer")
+
+    async def stalled_send(*_: object, **__: object) -> None:
+        await hang("send")
+
+    transport.stop.side_effect = stop
+    transport._sender.close.side_effect = partial(hang, "sender")
+    transport.client.close.side_effect = partial(hang, "client")
+    transport._message_accumulator.fail_all.side_effect = lambda _: flush_ready.set()
+    if broker_available:
+        transport.send_and_wait.side_effect = stalled_send
+    else:
+        transport.start.side_effect = KafkaConnectionError
+    store = MagicMock(spec=OutboxStore)
+    store.claim.return_value = message
+    policy = PublishPolicy(publish_timeout=0.05, cleanup_timeout=0.2)
+    sender = kafka.KafkaSender("broker:9092", cleanup_timeout=policy.cleanup_timeout)
+    baseline = asyncio.all_tasks()
+    async with asyncio.timeout(1):
+        assert await OutboxPublisher(store, sender, policy).publish_once()
+        await sender.close()
+    assert finished[-3:] == ["producer", "sender", "client"]
+    assert len(flushed) == 1 and flushed[0].done()
+    assert asyncio.all_tasks() == baseline
+    transport.stop.assert_awaited_once()
+    transport._sender.close.assert_awaited_once()
+    transport.client.close.assert_awaited_once()
+    store.mark_published.assert_not_awaited()
+    store.reschedule.assert_awaited_once_with(message, 8)
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_during_hanging_cleanup_is_propagated(
+    producer: MagicMock, message: OutboxMessage
+) -> None:
+    transport = producer.return_value
+    producer_entered, sender_entered = asyncio.Event(), asyncio.Event()
+    finished: list[str] = []
+
+    async def stop() -> None:
+        producer_entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.append("producer")
+
+    async def stop_sender() -> None:
+        sender_entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.append("sender")
+
+    transport.stop.side_effect = stop
+    transport._sender.close.side_effect = stop_sender
+    transport.send_and_wait.side_effect = KafkaConnectionError
+    store = MagicMock(spec=OutboxStore)
+    store.claim.return_value = message
+    policy = PublishPolicy(cleanup_timeout=0.3)
+    sender = kafka.KafkaSender("broker:9092", cleanup_timeout=policy.cleanup_timeout)
+    baseline = asyncio.all_tasks()
+    async with asyncio.timeout(1), asyncio.TaskGroup() as tasks:
+        publish = tasks.create_task(
+            OutboxPublisher(store, sender, policy).publish_once()
+        )
+        await producer_entered.wait()
+        publish.cancel()
+        await sender_entered.wait()
+        assert not publish.done()
+        publish.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await publish
+    assert finished == ["producer", "sender"]
+    assert asyncio.all_tasks() == baseline
+    transport.client.close.assert_awaited_once()
+    store.mark_published.assert_not_awaited()
+    store.reschedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_error_does_not_replace_send_cancellation(
+    producer: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    transport = producer.return_value
+    transport.send_and_wait.side_effect = asyncio.CancelledError
+    transport.stop.side_effect = RuntimeError("cleanup failed")
+    with pytest.raises(asyncio.CancelledError):
+        await kafka.KafkaSender("broker:9092").send("topic", b"key", b"payload")
+    transport.client.close.assert_awaited_once()
+    assert "Kafka producer cleanup failed during cancellation" in caplog.messages
 
 
 @pytest.mark.asyncio
@@ -245,7 +370,9 @@ async def test_runtime_closes_kafka_on_worker_failure(
     monkeypatch.setattr(runtime, "OutboxPublisher", MagicMock(return_value=publisher))
     with pytest.raises(RuntimeError, match="worker failed"):
         await runtime.run_publisher(MagicMock(), outbox, "broker:9092")
-    sender_constructor.assert_called_once_with("broker:9092")
+    sender_constructor.assert_called_once_with(
+        "broker:9092", cleanup_timeout=PublishPolicy().cleanup_timeout
+    )
     transport.close.assert_awaited_once()
 
 

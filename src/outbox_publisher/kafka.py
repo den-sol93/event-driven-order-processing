@@ -1,17 +1,29 @@
 """Kafka producer with acknowledgement and bounded delivery attempts."""
 
 import asyncio
+import logging
 from contextlib import suppress
+from math import inf
 
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError, KafkaTimeoutError, ProducerClosed
 
-from outbox_publisher.application import PublishUnavailable
+from outbox_publisher.application import DEFAULT_CLEANUP_TIMEOUT, PublishUnavailable
+
+logger = logging.getLogger(__name__)
 
 
 class KafkaSender:
-    def __init__(self, bootstrap_servers: str) -> None:
+    def __init__(
+        self,
+        bootstrap_servers: str,
+        *,
+        cleanup_timeout: float = DEFAULT_CLEANUP_TIMEOUT,
+    ) -> None:
+        if not 0 < cleanup_timeout < inf:
+            raise ValueError("Kafka cleanup timeout must be positive and finite")
         self._bootstrap_servers = bootstrap_servers
+        self._cleanup_timeout = cleanup_timeout
         self._producer: AIOKafkaProducer | None = None
 
     async def send(self, topic: str, key: bytes, payload: bytes) -> None:
@@ -27,7 +39,10 @@ class KafkaSender:
                 await self._producer.start()  # type: ignore[no-untyped-call]
             await self._producer.send_and_wait(topic, payload, key=key)  # type: ignore[no-untyped-call]
         except asyncio.CancelledError:
-            await self._abort()
+            try:
+                await self.close()
+            except Exception:
+                logger.exception("Kafka producer cleanup failed during cancellation")
             raise
         except KafkaError as error:
             if not (
@@ -35,20 +50,56 @@ class KafkaSender:
                 or isinstance(error, (KafkaTimeoutError, ProducerClosed))
             ):
                 raise
-            await self._abort()
+            await self.close()
             raise PublishUnavailable(type(error).__name__) from error
-
-    async def _abort(self) -> None:
-        # aiokafka 0.15 can retry idempotent batches indefinitely. Stop its
-        # sender before resolving the waiters, since it can still requeue a batch.
-        if self._producer is not None:
-            with suppress(TimeoutError):
-                async with asyncio.timeout(1):
-                    await self._producer._sender.close()  # type: ignore[no-untyped-call]
-            self._producer._message_accumulator.fail_all(ProducerClosed())  # type: ignore[no-untyped-call]
-        await self.close()
 
     async def close(self) -> None:
         if self._producer is not None:
             producer, self._producer = self._producer, None
-            await producer.stop()  # type: ignore[no-untyped-call]
+            # Join this finite cleanup task even if the caller is cancelled again.
+            cleanup = asyncio.create_task(self._close_producer(producer))
+            cancellation = None
+            try:
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as error:
+                        cancellation = error
+                cleanup.result()
+            finally:
+                if cancellation is not None:
+                    raise cancellation
+
+    async def _close_producer(self, producer: AIOKafkaProducer) -> None:
+        started = asyncio.get_running_loop().time()
+        deadline = started + self._cleanup_timeout
+        try:
+            async with asyncio.timeout_at(started + self._cleanup_timeout / 2):
+                await producer.stop()  # type: ignore[no-untyped-call]
+        except Exception as error:
+            logger.warning("Kafka producer stop did not complete, forcing close")
+            await self._force_close(
+                producer, started + self._cleanup_timeout * 0.75, deadline
+            )
+            if not isinstance(error, (TimeoutError, KafkaError)):
+                raise
+
+    @staticmethod
+    async def _force_close(
+        producer: AIOKafkaProducer, sender_deadline: float, deadline: float
+    ) -> None:
+        # aiokafka 0.15.0 has no public abort. stop() flushes idempotent batches
+        # and marks the producer closed before flushing. Once a bounded stop
+        # fails, join the sender before failing pending batches so it cannot
+        # requeue them. Failing the batches also unblocks stop()'s flush task.
+        try:
+            with suppress(TimeoutError):
+                async with asyncio.timeout_at(sender_deadline):
+                    await producer._sender.close()  # type: ignore[no-untyped-call]
+        finally:
+            try:
+                producer._message_accumulator.fail_all(ProducerClosed())  # type: ignore[no-untyped-call]
+            finally:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout_at(deadline):
+                        await producer.client.close()  # type: ignore[no-untyped-call]
