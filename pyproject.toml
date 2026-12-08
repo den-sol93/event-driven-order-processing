@@ -17,6 +17,7 @@ dependencies = [
 [project.scripts]
 order-service = "order_service.main:main"
 payment-outbox-publisher = "payment_service.main:main"
+payment-service = "payment_service.service:main"
 
 [dependency-groups]
 dev = [
