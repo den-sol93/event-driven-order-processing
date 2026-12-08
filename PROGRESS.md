@@ -93,3 +93,31 @@
 **Коммит.** `docs: record final MVP-020 review` в `feature/mvp-020-event-contracts`.
 
 **Следующий шаг.** Проверить Actions для последнего HEAD PR №2. После успешного прогона объединить PR merge-коммитом и перейти к MVP-030.
+
+## MVP-030 · 2026-12-08 · выполнено
+
+**Результат.** После успешного [GitHub Actions на c46af3c](https://github.com/den-sol93/event-driven-order-processing/actions/runs/47906414377) PR №2 объединён merge-коммитом `0a11f7f`. Локальная main синхронизирована, feature-ветки сохранены. В новой ветке добавлены независимые миграции Alembic и SQLAlchemy Core metadata для Orders DB и Payments DB. В каждой БД собственные outbox и processed_events. Фабрики SQLAlchemy Async создают ограниченный пул и выдают новую сессию на единицу работы. Qwen через Aider подготовила обе схемы и фабрики. Codex исправил импорты, ограничения и значения по умолчанию, затем проверил сгенерированные миграции.
+
+**Файлы.** migrations/, src/order_service/persistence.py, src/payment_service/persistence.py, tests/test_persistence.py, tests/test_text_files.py, integration_tests/test_persistence_postgres.py, README.md, ARCHITECTURE.md, ADR-0006 и PROGRESS.md.
+
+**Проверки.**
+
+- На Windows прошли Ruff check, Ruff format, строгий mypy и 27 базовых тестов. Покрыты 57 из 57 исполняемых строк и 4 из 4 ветвлений.
+- 10 интеграционных тестов прошли на реальных PostgreSQL и Kafka. Для каждой БД подтверждены upgrade, downgrade и повторный upgrade, отсутствие расхождений по Alembic, сохранение транзакции после коммита и откат всех трёх записей при нарушении уникальности. После принудительного разрыва PostgreSQL-соединения тот же pool выдал рабочее соединение.
+- В SQL-режиме Alembic подтверждена независимость скриптов для двух БД. Временный стенд для генерации миграций удалён.
+
+**Коммит.** `feat: add service migrations and async units of work` в `feature/mvp-030-persistence`.
+
+**Следующий шаг.** Ревью PR MVP-030, затем MVP-040 — создание и чтение заказа через FastAPI.
+
+## MVP-030.1 · 2026-12-08 · выполнено
+
+**Результат.** Проверены ограничения PostgreSQL для суммы, валюты, статусов, уникальности платежа, причины отказа, числа попыток и lease outbox. Каждый тест persistence применяет миграции в отдельной временной схеме на общем стенде. Проверка коммита использует идентификаторы конкретных записей. Smoke Kafka пишет в отдельный топик со своей группой потребителя. Отмена задачи после записей, но до коммита, откатывает бизнес-запись, outbox и маркер обработки. Следующая транзакция через тот же пул успешно коммитится. Для MVP-060 запланирована проверка двух конкурентных транзакций одного заказа.
+
+**Файлы.** integration_tests/test_kafka.py, integration_tests/test_persistence_postgres.py, ROADMAP.md и PROGRESS.md.
+
+**Проверки.** Ruff check, Ruff format, mypy и 27 базовых тестов прошли с покрытием 100% строк и ветвлений. Все 32 интеграционных случая прошли в обратном порядке на одном Compose-стенде. Qwen через Aider изолировала Kafka smoke и подготовила черновик теста отмены. Codex заменил ожидание по времени синхронизацией по завершённым SQL-записям. Статус удалённой проверки доступен в [Checks PR №3](https://github.com/den-sol93/event-driven-order-processing/pull/3/checks).
+
+**Коммит.** `test: harden persistence integration coverage` в существующей ветке `feature/mvp-030-persistence`.
+
+**Следующий шаг.** Ревью обновлённого PR №3 и решение владельца о слиянии.

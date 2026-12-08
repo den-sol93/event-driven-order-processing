@@ -1,6 +1,7 @@
 """Check topic provisioning and manual offset recovery with a real broker."""
 
 import asyncio
+import uuid
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from conftest import run_compose
@@ -8,7 +9,6 @@ from testcontainers.compose import DockerCompose
 
 ORDERS_TOPIC = "orders.events.v1"
 PAYMENTS_TOPIC = "payments.events.v1"
-GROUP = "infrastructure-smoke"
 KEY = b"smoke-order"
 
 
@@ -43,7 +43,24 @@ def test_kafka_retains_records_and_group_offset_on_recreate(
     assert port is not None
     address = f"127.0.0.1:{port}"
     original = stand.get_container("kafka")
-    partition, committed = asyncio.run(publish_and_commit(address))
+    topic = f"infra-smoke-{uuid.uuid4().hex}"
+    run_compose(
+        stand,
+        "exec",
+        "-T",
+        "kafka",
+        "/opt/kafka/bin/kafka-topics.sh",
+        "--bootstrap-server",
+        "kafka:29092",
+        "--create",
+        "--topic",
+        topic,
+        "--partitions",
+        "3",
+        "--replication-factor",
+        "1",
+    )
+    partition, committed = asyncio.run(publish_and_commit(address, topic))
 
     run_compose(
         stand,
@@ -60,28 +77,28 @@ def test_kafka_retains_records_and_group_offset_on_recreate(
     asyncio.run(assert_resume(address, partition, committed))
 
 
-def consumer_for(address: str) -> AIOKafkaConsumer:
+def consumer_for(address: str, topic: str) -> AIOKafkaConsumer:
     # aiokafka 0.15 leaves client constructors untyped.
     return AIOKafkaConsumer(  # type: ignore[no-untyped-call]
-        ORDERS_TOPIC,
+        topic,
         bootstrap_servers=address,
-        group_id=GROUP,
+        group_id=topic,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
     )
 
 
-async def publish_and_commit(address: str) -> tuple[TopicPartition, int]:
+async def publish_and_commit(address: str, topic: str) -> tuple[TopicPartition, int]:
     async with asyncio.timeout(30):
         async with AIOKafkaProducer(  # type: ignore[no-untyped-call]
             bootstrap_servers=address, acks="all", enable_idempotence=True
         ) as producer:
-            first = await producer.send_and_wait(ORDERS_TOPIC, b"committed", key=KEY)
-            second = await producer.send_and_wait(ORDERS_TOPIC, b"pending", key=KEY)
+            first = await producer.send_and_wait(topic, b"committed", key=KEY)
+            second = await producer.send_and_wait(topic, b"pending", key=KEY)
         assert second.partition == first.partition
         assert second.offset == first.offset + 1
-        partition = TopicPartition(ORDERS_TOPIC, first.partition)
-        async with consumer_for(address) as consumer:
+        partition = TopicPartition(topic, first.partition)
+        async with consumer_for(address, topic) as consumer:
             record = await consumer.getone()
             assert (record.key, record.value, record.offset) == (
                 KEY,
@@ -99,7 +116,8 @@ async def publish_and_commit(address: str) -> tuple[TopicPartition, int]:
 async def assert_resume(
     address: str, partition: TopicPartition, committed: int
 ) -> None:
-    async with asyncio.timeout(30), consumer_for(address) as consumer:
+    topic = partition.topic
+    async with asyncio.timeout(30), consumer_for(address, topic) as consumer:
         record = await consumer.getone()
         assert (record.partition, record.offset, record.key, record.value) == (
             partition.partition,
