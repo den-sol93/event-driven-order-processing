@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+import time
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -20,6 +21,42 @@ from order_service.persistence import orders, outbox
 
 ORDER_DATA = {"amount_minor": 1250, "currency": "EUR"}
 LOOP_OPTIONS = {"loop_factory": asyncio.SelectorEventLoop}
+
+
+def test_order_api_with_publisher_and_kafka_offline(orders_database: URL) -> None:
+    observer = create_engine(orders_database, poolclass=NullPool)
+    try:
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{offline.getsockname()[1]}"
+            app = create_app(orders_database, address)
+            with TestClient(app, backend_options=LOOP_OPTIONS) as client:
+                assert client.get("/ready").status_code == 200
+                first_order = client.post("/orders", json=ORDER_DATA)
+                assert first_order.status_code == 201
+                order_id = UUID(first_order.json()["order_id"])
+                with observer.connect() as connection:
+                    deadline = time.monotonic() + 10
+                    while True:
+                        entry = (
+                            connection.execute(
+                                select(outbox).where(outbox.c.order_id == order_id)
+                            )
+                            .mappings()
+                            .one()
+                        )
+                        if entry.attempts > 0:
+                            break
+                        assert time.monotonic() < deadline, (
+                            "publisher did not record retry"
+                        )
+                        time.sleep(0.02)
+                    assert entry.published_at is None
+                    assert entry.payload
+                assert client.get("/ready").status_code == 200
+                assert client.post("/orders", json=ORDER_DATA).status_code == 201
+    finally:
+        observer.dispose()
 
 
 def test_order_round_trip_without_kafka(orders_database: URL) -> None:

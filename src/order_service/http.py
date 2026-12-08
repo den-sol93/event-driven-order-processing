@@ -12,8 +12,9 @@ from sqlalchemy import URL, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from order_service.application import Currency, Order, OrderService
-from order_service.persistence import create_database
+from order_service.persistence import create_database, outbox
 from order_service.repository import postgres_transactions
+from outbox_publisher.runtime import run_publisher
 
 OrderId = Annotated[
     str,
@@ -31,7 +32,9 @@ class CreateOrderRequest(BaseModel):
     currency: Currency
 
 
-def create_app(database_url: URL) -> FastAPI:
+def create_app(
+    database_url: URL, kafka_bootstrap_servers: str | None = None
+) -> FastAPI:
     engine, sessions = create_database(database_url)
     service = OrderService(postgres_transactions(sessions))
 
@@ -43,7 +46,17 @@ def create_app(database_url: URL) -> FastAPI:
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
             await check_database()
-            yield
+            async with asyncio.TaskGroup() as tasks:
+                publisher = None
+                if kafka_bootstrap_servers:
+                    publisher = tasks.create_task(
+                        run_publisher(sessions, outbox, kafka_bootstrap_servers)
+                    )
+                try:
+                    yield
+                finally:
+                    if publisher is not None:
+                        publisher.cancel()
         finally:
             await engine.dispose()
 

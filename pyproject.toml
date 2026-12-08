@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 order-service = "order_service.main:main"
+payment-outbox-publisher = "payment_service.main:main"
 
 [dependency-groups]
 dev = [
@@ -33,7 +34,7 @@ requires = ["uv_build>=0.13.10,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["event_contracts", "order_service", "payment_service"]
+module-name = ["event_contracts", "order_service", "outbox_publisher", "payment_service"]
 
 [tool.ruff]
 target-version = "py315"

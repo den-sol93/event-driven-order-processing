@@ -122,7 +122,7 @@
 
 **Следующий шаг.** MVP-040 в ветке `feature/mvp-040-order-service`.
 
-## MVP-040 · 2026-12-09 · реализовано
+## MVP-040 · 2026-12-09 · выполнено
 
 **Результат.** Order Service принимает `POST /orders` и возвращает `201` со статусом `pending_payment` после успешного коммита. `GET /orders/{order_id}` читает сохранённое состояние или возвращает `404`. HTTP-адаптер строго валидирует тело запроса и UUID. Прикладной сценарий генерирует `order_id`, `correlation_id` и `event_id`. PostgreSQL сохраняет заказ и конверт `order.created` в одной транзакции. Для запуска, readiness и записи заказа достаточно Orders DB.
 
@@ -134,6 +134,22 @@
 - На Windows с Python 3.15.2 прошли `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy и 51 тест pytest. Покрыты 168 из 168 строк и 8 из 8 ветвлений.
 - Все 36 интеграционных тестов прошли на реальных PostgreSQL и Kafka. Новый набор использует отдельный Compose-стенд только с Orders DB. Подтверждены чтение заказа и outbox отдельным соединением после `201`, откат при отказе вставки в outbox и при ошибке на коммите, а также завершение запроса в работе при остановке Uvicorn.
 
-**Коммит.** `feat: implement transactional order creation and lookup` в ветке `feature/mvp-040-order-service`. Результаты CI доступны в [Checks PR №4](https://github.com/den-sol93/event-driven-order-processing/pull/4/checks).
+**Коммит.** `e03212e` (`feat: implement transactional order creation and lookup`). Независимое ревью завершилось без блокирующих замечаний. Для последнего HEAD [GitHub Actions](https://github.com/den-sol93/event-driven-order-processing/actions/runs/48161381774) прошёл на Windows и Ubuntu, включая интеграции на Ubuntu. [PR №4](https://github.com/den-sol93/event-driven-order-processing/pull/4) объединён merge-коммитом `b2a15e0`, локальная `main` синхронизирована, история сохранена.
 
-**Следующий шаг.** Принять MVP-040 после ревью и проверки CI. Следующая задача дорожной карты — MVP-050, публикация outbox.
+**Следующий шаг.** MVP-050 в ветке `feature/mvp-050-outbox-publisher`.
+
+## MVP-050 · 2026-12-09 · реализовано
+
+**Результат.** Order Service и Payment Service используют общий publisher со своими таблицами outbox. Захват через `FOR UPDATE SKIP LOCKED` коммитит lease до вызова Kafka. Обе операции финализации проверяют токен и срок lease. Отметка отправки следует за ACK, временный сбой планирует повтор с ограниченным backoff, отмена оставляет событие для повторного захвата по истечении lease. Producer использует `acks="all"` и идемпотентность, ключ равен `order_id`. Повтор сохраняет исходные байты конверта и идентификаторы. Семантика между PostgreSQL и Kafka остаётся at least once.
+
+**Файлы.** `src/outbox_publisher/`, `src/order_service/{http,main}.py`, `src/payment_service/main.py`, `pyproject.toml`, тесты Order Service и outbox, README.md, ARCHITECTURE.md, ADR-0002, ADR-0004 и PROGRESS.md.
+
+**Проверки.**
+
+- Qwen через Aider подготовила прикладной модуль, адаптер PostgreSQL и адресную правку README. После ревью Codex скорректировал границы транзакций, проверки lease, таймаут и backoff, подключил producer и обе точки запуска.
+- На Windows с Python 3.15.2 прошли `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy и 73 базовых теста. Покрыты 321 из 321 строки и 38 из 38 ветвлений. Версии зависимостей сохранены.
+- Прошли все 45 интеграционных тестов на реальных PostgreSQL и Kafka. Проверены публикация из обеих БД, конкурентный захват и освобождение транзакции перед ожиданием ACK, перенос следующей попытки, таймаут при приостановленном брокере, отмена до и после ACK, перехват истёкшего lease и отказ устаревшему владельцу. Order Service сохранял заказы при включённом publisher и недоступной Kafka.
+
+**Коммит.** `feat: publish outbox events with leased retries` в ветке `feature/mvp-050-outbox-publisher`. Результаты GitHub Actions доступны в PR этой ветки.
+
+**Следующий шаг.** Ревью MVP-050. Следующий этап дорожной карты — MVP-060, обработка платежа и подтверждение смещения Kafka после локального коммита.
