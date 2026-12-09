@@ -211,7 +211,9 @@ def test_both_terminal_statuses_survive_replay_and_conflicting_results(
 
 @pytest.mark.parametrize("invalid", ["envelope", "unknown-order", "key"])
 def test_invalid_result_blocks_its_partition_without_advancing_offset(
-    case: Case, invalid: str
+    case: Case,
+    invalid: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def check() -> None:
         async with asyncio.timeout(30), database(case) as (engine, sessions):
@@ -245,7 +247,7 @@ def test_invalid_result_blocks_its_partition_without_advancing_offset(
                     else None,
                     key=b"wrong-key" if invalid == "key" else None,
                 )
-                await deliver(sender, case, after)
+                queued = await deliver(sender, case, after)
                 independent = await deliver(sender, case, unaffected, partition=1)
             async with connected(case, command.apply) as adapter:
                 for _ in range(3):
@@ -271,6 +273,43 @@ def test_invalid_result_blocks_its_partition_without_advancing_offset(
                 other.order_id: "paid",
             }
             assert await markers(engine) == {before.event_id, unaffected.event_id}
+            block = next(
+                record
+                for record in caplog.records
+                if record.message == "Event blocked its partition"
+            )
+            context = vars(block)
+            assert (context["topic"], context["partition"], context["offset"]) == (
+                case.topic,
+                first.partition,
+                blocked.offset,
+            )
+            if invalid == "unknown-order":
+                assert context["event_id"] == str(poison.event_id)
+                async with engine.begin() as writer:
+                    await writer.execute(
+                        orders.insert().values(
+                            id=target.order_id,
+                            correlation_id=target.correlation_id,
+                            amount_minor=target.amount_minor,
+                            currency=target.currency,
+                        )
+                    )
+                async with connected(case, command.apply) as adapter:
+                    await adapter.consume_one()
+                    assert (
+                        await committed(adapter.consumer, first) == blocked.offset + 1
+                    )
+                    await adapter.consume_one()
+                    assert await committed(adapter.consumer, first) == queued.offset + 1
+                    assert adapter.assignment.readiness.ready
+                assert set((await statuses(engine)).values()) == {"paid"}
+                assert await markers(engine) == {
+                    before.event_id,
+                    unaffected.event_id,
+                    poison.event_id,
+                    after.event_id,
+                }
 
     asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
 

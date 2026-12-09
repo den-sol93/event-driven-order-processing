@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 from conftest import ROOT, run_compose
 from httpx2 import Client
-from sqlalchemy import URL, Engine, create_engine, select, text
+from sqlalchemy import URL, Engine, create_engine, func, select, text, update
 from sqlalchemy.pool import NullPool
 from testcontainers.compose import DockerCompose
 
@@ -110,23 +110,41 @@ def terminal(http: Client, order_id: UUID) -> bool:
     return response.json()["status"] in {"paid", "payment_failed"}
 
 
+def is_published(engine: Engine, event_id: UUID) -> bool:
+    with engine.connect() as conn:
+        return (
+            conn.scalar(
+                select(outbox.c.published_at).where(outbox.c.event_id == event_id)
+            )
+            is not None
+        )
+
+
 def logs(stack: DockerCompose, service: str) -> list[dict[str, object]]:
     result = run_compose(stack, "logs", "--no-color", "--no-log-prefix", service)
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
 
-def test_order_cold_start_and_same_order_recovers(
+@pytest.mark.parametrize(
+    "cold_start", [True, False], ids=["cold-start", "running-stack"]
+)
+def test_order_accepts_request_and_recovers_after_broker_outage(
     application_stack: DockerCompose,
+    cold_start: bool,
 ) -> None:
     stack = application_stack
-    up(stack, "kafka")
-    run_compose(stack, "stop", "kafka")
-    up(stack, "order-service")
+    if cold_start:
+        up(stack, "kafka")
+        run_compose(stack, "stop", "kafka")
+        up(stack, "order-service")
+        assert not run_compose(stack, "ps", "--all", "-q", "kafka-init").stdout.strip()
+    else:
+        up(stack)
+        run_compose(stack, "stop", "kafka")
     original = run_compose(stack, "ps", "-q", "order-service").stdout.strip()
     assert original
     stopped = run_compose(stack, "ps", "--status", "exited", "-q", "kafka")
     assert stopped.stdout.strip()
-    assert not run_compose(stack, "ps", "--all", "-q", "kafka-init").stdout.strip()
 
     database = observer(stack, "orders")
     try:
@@ -159,32 +177,39 @@ def test_order_cold_start_and_same_order_recovers(
                 lambda: terminal(http, order_id),
                 "original order did not reach a terminal status",
             )
-            with database.connect() as conn:
-                assert (
-                    conn.scalar(
-                        select(outbox.c.published_at).where(
-                            outbox.c.event_id == event.event_id
-                        )
-                    )
-                    is not None
-                )
+            wait_until(
+                lambda: is_published(database, event.event_id),
+                "outbox was not finalized",
+            )
     finally:
         database.dispose()
 
 
-def is_waiting_for_insert(engine: Engine, table: str) -> bool:
+def blocked_insert_pid(engine: Engine, table: str) -> int | None:
     with engine.connect() as conn:
-        return bool(
-            conn.scalar(
+        return (
+            conn.execute(
                 text(
-                    "SELECT EXISTS (SELECT FROM pg_locks AS locks "
+                    "SELECT locks.pid FROM pg_locks AS locks "
                     "JOIN pg_stat_activity AS activity USING (pid) "
                     "WHERE locks.relation = to_regclass(:table) "
                     "AND locks.mode = 'RowExclusiveLock' AND NOT locks.granted "
-                    "AND activity.query LIKE :query)"
+                    "AND activity.query LIKE :query"
                 ),
                 {"table": table, "query": f"INSERT INTO {table}%"},
             )
+            .scalars()
+            .one_or_none()
+        )
+
+
+def backend_closed(engine: Engine, pid: int) -> bool:
+    with engine.connect() as conn:
+        return (
+            conn.scalar(
+                text("SELECT pid FROM pg_stat_activity WHERE pid = :pid"), {"pid": pid}
+            )
+            is None
         )
 
 
@@ -227,15 +252,34 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                     assert seed.status_code == 201
                     seed_id = UUID(seed.json()["order_id"])
                     wait_until(
-                        lambda: is_waiting_for_insert(payments_db, "payments"),
+                        lambda: blocked_insert_pid(payments_db, "payments") is not None,
                         "Payment Service did not reach insert",
                     )
-                    order_lock.exec_driver_sql("LOCK TABLE outbox IN SHARE MODE")
+                    payment_pid = blocked_insert_pid(payments_db, "payments")
+                    assert payment_pid is not None
+                    order_lock.exec_driver_sql(
+                        "LOCK TABLE outbox IN SHARE ROW EXCLUSIVE MODE"
+                    )
+                    order_lock.exec_driver_sql(
+                        """
+                        CREATE FUNCTION defer_outbox() RETURNS trigger LANGUAGE plpgsql
+                        AS $$ BEGIN
+                            NEW.next_attempt_at := 'infinity';
+                            RETURN NEW;
+                        END; $$
+                        """
+                    )
+                    order_lock.exec_driver_sql(
+                        "CREATE TRIGGER defer_outbox BEFORE INSERT ON outbox "
+                        "FOR EACH ROW EXECUTE FUNCTION defer_outbox()"
+                    )
                     request = workers.submit(http.post, "/orders", json=ORDER_BODY)
                     wait_until(
-                        lambda: is_waiting_for_insert(orders_db, "outbox"),
+                        lambda: blocked_insert_pid(orders_db, "outbox") is not None,
                         "Order Service did not reach outbox insert",
                     )
+                    order_pid = blocked_insert_pid(orders_db, "outbox")
+                    assert order_pid is not None
                     started = time.monotonic()
                     # The services explicitly declare SIGTERM as the Compose stop signal.
                     stopping = workers.submit(
@@ -264,14 +308,25 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                 assert time.monotonic() - started < 20
             assert_stopped(stack, "order-service")
             assert_stopped(stack, "payment-service")
+            wait_until(
+                lambda: (
+                    backend_closed(orders_db, order_pid)
+                    and backend_closed(payments_db, payment_pid)
+                ),
+                "service database connections remained open",
+                seconds=5,
+            )
             with orders_db.connect() as conn:
                 assert (
-                    conn.scalar(select(orders.c.id).where(orders.c.id == second_id))
-                    == second_id
+                    conn.scalar(select(orders.c.status).where(orders.c.id == second_id))
+                    == "pending_payment"
                 )
-                assert conn.scalar(
-                    select(outbox.c.event_id).where(outbox.c.order_id == second_id)
-                )
+                pending = conn.execute(
+                    select(outbox.c.event_id, outbox.c.published_at).where(
+                        outbox.c.order_id == second_id
+                    )
+                ).one()
+                assert pending.published_at is None
             with payments_db.connect() as conn:
                 assert (
                     conn.scalar(
@@ -286,6 +341,14 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                         payment_db.outbox.c.order_id == seed_id
                     )
                 )
+                assert (
+                    conn.scalar(
+                        select(payment_db.payments.c.id).where(
+                            payment_db.payments.c.order_id == second_id
+                        )
+                    )
+                    is None
+                )
             for name, action, order in (
                 ("order-service", "Order created", seed_id),
                 ("payment-service", "Payment result committed", seed_id),
@@ -297,6 +360,13 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                 )
                 assert entry["correlation_id"] == seed.json()["correlation_id"]
                 assert entry["event_id"] and entry["time"] and entry["level"] == "INFO"
+            with orders_db.begin() as writer:
+                writer.exec_driver_sql("DROP TRIGGER defer_outbox ON outbox")
+                writer.execute(
+                    update(outbox)
+                    .where(outbox.c.event_id == pending.event_id)
+                    .values(next_attempt_at=func.now())
+                )
             up(stack, "order-service", "payment-service")
             with client(stack, "order-service", 8000) as restarted:
                 wait_until(
@@ -305,6 +375,10 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                     ),
                     "in-flight orders did not recover",
                 )
+            wait_until(
+                lambda: is_published(orders_db, pending.event_id),
+                "recovered outbox was not finalized",
+            )
     finally:
         orders_db.dispose()
         payments_db.dispose()

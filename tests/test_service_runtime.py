@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import signal
+import sys
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -44,6 +45,28 @@ def test_logging_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
         "trace",
     )
     assert enriched["offset"] == 9
+
+
+def test_exception_log_contains_trace_and_identifiers_without_exception_text() -> None:
+    record = logging.LogRecord("orders", logging.ERROR, "", 0, "Failed", (), None)
+    vars(record).update(order_id="order", event_id="event", correlation_id="trace")
+    try:
+        raise ValueError("private payload")
+    except ValueError:
+        record.exc_info = sys.exc_info()
+    result = http.JsonLogFormatter("order-service").format(record)
+    fields = json.loads(result)
+    assert len(result.splitlines()) == 1
+    assert "private payload" not in result
+    assert fields["exception"]["type"] == "ValueError"
+    assert fields["exception"]["traceback"][0].endswith(
+        "in test_exception_log_contains_trace_and_identifiers_without_exception_text"
+    )
+    assert (fields["order_id"], fields["event_id"], fields["correlation_id"]) == (
+        "order",
+        "event",
+        "trace",
+    )
 
 
 @pytest.mark.asyncio

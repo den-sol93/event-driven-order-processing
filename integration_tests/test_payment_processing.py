@@ -1,10 +1,13 @@
 """Verify payment transactions and consumer offsets using PostgreSQL and Kafka."""
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+import multiprocessing
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
+from typing import Protocol
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -19,7 +22,7 @@ from aiokafka.errors import (
 from aiokafka.protocol.commit import OffsetCommitRequest
 from aiokafka.structs import RecordMetadata
 from conftest import migrated_database, run_compose
-from sqlalchemy import URL, select
+from sqlalchemy import URL, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from testcontainers.compose import DockerCompose
@@ -33,7 +36,8 @@ from event_contracts.schemas import (
 )
 from kafka_consumer import consumer as consumer_module
 from kafka_consumer.consumer import ConsumerReadiness, OwnershipLost
-from outbox_publisher.application import OutboxPublisher, PublishPolicy
+from order_service import persistence as order_db
+from outbox_publisher.application import OutboxMessage, OutboxPublisher, PublishPolicy
 from outbox_publisher.kafka import KafkaSender
 from outbox_publisher.postgres import PostgresOutbox
 from payment_service.application import OrderRequest, PaymentService, PaymentTransaction
@@ -162,6 +166,230 @@ async def counts(engine: AsyncEngine) -> tuple[int, int, int]:
             len((await observer.execute(select(outbox.c.event_id))).all()),
             len((await observer.execute(select(processed_events.c.event_id))).all()),
         )
+
+
+@contextmanager
+def worker_process(
+    target: Callable[[ProcessSignal], None],
+) -> Iterator[tuple[ProcessSignal, Callable[[], None]]]:
+    context = multiprocessing.get_context("spawn")
+    receive, notify = context.Pipe(duplex=False)
+    with receive, notify:
+        worker = context.Process(target=target, args=(notify,))
+        worker.start()
+        notify.close()
+
+        def kill() -> None:
+            worker.kill()
+            worker.join(timeout=10)
+            assert worker.exitcode not in (0, None)
+
+        try:
+            yield receive, kill
+        finally:
+            if worker.is_alive():
+                kill()
+            worker.close()
+
+
+class ProcessSignal(Protocol):
+    def poll(self, timeout: float, /) -> bool: ...
+    def recv_bytes(self) -> bytes: ...
+    def send_bytes(self, data: bytes, /) -> None: ...
+
+
+async def wait_for_crash_point(receive: ProcessSignal) -> None:
+    assert await asyncio.to_thread(receive.poll, 20), "worker did not reach crash point"
+    assert receive.recv_bytes() == b"ready"
+
+
+async def broker_offset(case: Case, partition: TopicPartition) -> int | None:
+    observer = AIOKafkaConsumer(  # type: ignore[no-untyped-call]
+        bootstrap_servers=case.address, group_id=case.topic, enable_auto_commit=False
+    )
+    async with observer:
+        return await confirmed(observer, partition)
+
+
+def payment_until_killed(case: Case, after_commit: bool, notify: ProcessSignal) -> None:
+    async def pause() -> None:
+        notify.send_bytes(b"ready")
+        await asyncio.Future[None]()
+
+    async def run() -> None:
+        async with database(case) as (_, sessions):
+            transactions = postgres_transactions(sessions, PAYMENT_GROUP)
+
+            @asynccontextmanager
+            async def gated_transaction() -> AsyncIterator[PaymentTransaction]:
+                async with transactions() as transaction:
+                    yield transaction
+                    if not after_commit:
+                        await pause()
+
+            service = PaymentService(gated_transaction)
+
+            async def process(request: OrderRequest) -> None:
+                await service.process(request)
+                await pause()
+
+            async with connected(case, process, client_id="payment-crash") as adapter:
+                await adapter.consume_one()
+
+    asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
+
+
+@pytest.mark.parametrize(
+    "after_commit", [False, True], ids=["before-commit", "after-commit"]
+)
+def test_killed_payment_worker_replays_and_drains_backlog(
+    case: Case, after_commit: bool
+) -> None:
+    async def check() -> None:
+        async with asyncio.timeout(60), database(case) as (engine, sessions):
+            order, backlog = new_order(), new_order()
+            partition = TopicPartition(case.topic, 0)
+            async with producer(case) as sender:
+                first = await send_order(sender, case, order)
+                queued = await send_order(sender, case, backlog)
+            expected = (1, 1, 1) if after_commit else (0, 0, 0)
+            with worker_process(partial(payment_until_killed, case, after_commit)) as (
+                phase,
+                kill,
+            ):
+                await wait_for_crash_point(phase)
+                assert await counts(engine) == expected
+                assert await broker_offset(case, partition) is None
+                kill()
+            assert await counts(engine) == expected
+            assert await broker_offset(case, partition) is None
+            async with engine.connect() as observer:
+                original_result = await observer.scalar(select(outbox.c.event_id))
+            async with connected(case, service_for(sessions).process) as adapter:
+                await adapter.consume_one()
+                assert await confirmed(adapter.consumer, partition) == first.offset + 1
+                assert await counts(engine) == (1, 1, 1)
+                if after_commit:
+                    async with engine.connect() as observer:
+                        assert (
+                            await observer.scalar(select(outbox.c.event_id))
+                            == original_result
+                        )
+                await adapter.consume_one()
+                assert await confirmed(adapter.consumer, partition) == queued.offset + 1
+            assert await counts(engine) == (2, 2, 2)
+            async with engine.connect() as observer:
+                assert set(await observer.scalars(select(payments.c.order_id))) == {
+                    order.order_id,
+                    backlog.order_id,
+                }
+
+    asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
+
+
+def publisher_until_killed(url: URL, address: str, notify: ProcessSignal) -> None:
+    class PauseAfterAck(PostgresOutbox):
+        async def mark_published(self, message: OutboxMessage) -> bool:
+            notify.send_bytes(b"ready")
+            return await asyncio.Future[bool]()
+
+    async def run() -> None:
+        engine, sessions = order_db.create_database(url)
+        sender = KafkaSender(address)
+        try:
+            await OutboxPublisher(
+                PauseAfterAck(sessions, order_db.outbox), sender, PublishPolicy()
+            ).publish_once()
+        finally:
+            await sender.close()
+            await engine.dispose()
+
+    asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
+
+
+def test_killed_publisher_after_ack_replays_identical_event_with_one_payment(
+    stand: DockerCompose,
+    case: Case,
+) -> None:
+    async def check(url: URL) -> None:
+        orders, sessions = order_db.create_database(url)
+        sender = KafkaSender(case.address)
+        event = new_order()
+        table = order_db.outbox
+        payload = encode_event(event)
+        try:
+            async with (
+                asyncio.timeout(45),
+                database(case) as (engine, payment_sessions),
+            ):
+                async with orders.begin() as writer:
+                    await writer.execute(
+                        table.insert().values(
+                            order_id=event.order_id,
+                            event_id=event.event_id,
+                            topic=case.topic,
+                            payload=payload,
+                        )
+                    )
+                with worker_process(
+                    partial(publisher_until_killed, url, case.address)
+                ) as (
+                    phase,
+                    kill,
+                ):
+                    await wait_for_crash_point(phase)
+                    kill()
+                async with orders.connect() as observer:
+                    entry = (await observer.execute(select(table))).mappings().one()
+                    assert entry.published_at is None and entry.lease_token is not None
+                store = PostgresOutbox(sessions, table)
+                policy = PublishPolicy()
+                assert await store.claim(policy.lease_seconds) is None
+
+                partition = TopicPartition(case.topic, 0)
+                subscriber = AIOKafkaConsumer(  # type: ignore[no-untyped-call]
+                    case.topic,
+                    bootstrap_servers=case.address,
+                    auto_offset_reset="earliest",
+                    enable_auto_commit=False,
+                )
+                async with subscriber:
+                    first = await subscriber.getone()
+                    assert (first.key, first.value) == (event_key(event), payload)
+                    async with orders.begin() as writer:
+                        await writer.execute(
+                            update(table).values(lease_expires_at=func.now())
+                        )
+                    assert await OutboxPublisher(store, sender, policy).publish_once()
+                    replay = await subscriber.getone()
+                    assert replay.offset > first.offset
+                    assert (replay.partition, replay.key, replay.value) == (
+                        first.partition,
+                        first.key,
+                        first.value,
+                    )
+                async with orders.connect() as observer:
+                    entry = (await observer.execute(select(table))).mappings().one()
+                    assert entry.published_at is not None and entry.lease_token is None
+                async with connected(
+                    case, service_for(payment_sessions).process
+                ) as adapter:
+                    await adapter.consume_one()
+                    assert (
+                        await confirmed(adapter.consumer, partition) == first.offset + 1
+                    )
+                    await adapter.consume_one()
+                    assert (
+                        await confirmed(adapter.consumer, partition)
+                        == replay.offset + 1
+                    )
+                assert await counts(engine) == (1, 1, 1)
+        finally:
+            await sender.close()
+            await orders.dispose()
+
+    with migrated_database(stand, "orders") as (url, _):
+        asyncio.run(check(url), loop_factory=asyncio.SelectorEventLoop)
 
 
 def test_payment_results_and_duplicate_offsets(case: Case) -> None:
