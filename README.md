@@ -15,7 +15,17 @@
 
 ## Запуск стенда
 
-Из корня репозитория запусти Docker Engine в режиме Linux-контейнеров и выполни одну команду Compose. Она собирает образ, применяет миграции, создаёт топики и ждёт готовности обоих сервисов.
+Для проверки из чистого checkout клонируй `main` из отдельного каталога. Потребуется доступ к репозиторию на чтение.
+
+```text
+git clone --branch main https://github.com/den-sol93/event-driven-order-processing.git
+cd event-driven-order-processing
+git status --short
+```
+
+Пустой вывод `git status --short` подтверждает чистый checkout.
+
+Запусти Docker Engine в режиме Linux-контейнеров. Команда Compose из корня репозитория собирает образ, применяет миграции, создаёт топики и ждёт готовности обоих сервисов.
 
 ```text
 docker compose up --build -d --wait
