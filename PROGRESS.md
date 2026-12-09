@@ -204,7 +204,7 @@ Consumer группы `payment-service.v1` явно подтверждает с�
 
 **Следующий шаг.** MVP-070 в ветке `feature/mvp-070-order-payment-results`.
 
-## MVP-070 · 2026-12-09 · реализовано
+## MVP-070 · 2026-12-09 · завершено
 
 **Результат.** Order Service потребляет `payment.completed` и `payment.failed` из `payments.events.v1` в группе `order-service.v1`. В одной транзакции Orders DB сохраняются маркер `event_id` и переход из `pending_payment` в `paid` или `payment_failed`. Повтор использует существующий маркер. Новый результат для терминального заказа сохраняет статус, а противоречие журналируется с исходным и предлагаемым статусом. Невалидная запись или результат для отсутствующего заказа блокирует только свою партицию. Смещение подтверждается после коммита.
 
@@ -218,6 +218,23 @@ Order Service и Payment Service используют общий Kafka-адап�
 - На Windows с Python 3.15.2 прошли `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy и 122 базовых теста. Покрыты 751 из 751 строки и 94 из 94 ветвлений. Версии зависимостей сохранены.
 - Прошли все 59 интеграционных тестов на реальных PostgreSQL и Kafka. Подтверждены оба перехода, повторная доставка, оба направления позднего противоречащего результата, откат маркера при ошибке UPDATE и блокировка невалидного конверта, неверного ключа и отсутствующего заказа. Соседняя партиция продвигается при заблокированной записи, а повторное подключение снова видит эту запись.
 
-**Коммит.** `feat: apply payment results to orders` в ветке `feature/mvp-070-order-payment-results`. Результаты CI доступны в PR этой ветки.
+**Коммит.** `c139844` (`feat: apply payment results to orders`). [GitHub Actions](https://github.com/den-sol93/event-driven-order-processing/actions/runs/48260236132) прошёл для этого HEAD на Windows и Ubuntu. [PR №9](https://github.com/den-sol93/event-driven-order-processing/pull/9) объединён merge-коммитом `35cd2c8`. Локальная `main` синхронизирована.
 
-**Следующий шаг.** Ревью MVP-070. Следующая задача дорожной карты — MVP-080.
+**Следующий шаг.** MVP-080 в ветке `feature/mvp-080-compose-runtime`.
+
+## MVP-080 · 2026-12-09 · реализовано
+
+**Результат.** `docker compose up --build -d --wait` собирает образ, применяет миграции, создаёт топики и ждёт готовности двух сервисов. Для запуска Order Service достаточно Orders DB и её миграции. Сервисы используют общий lifecycle с `TaskGroup`, эндпоинты `/health` и `/ready`, JSON-логи и ограниченное завершение работы по SIGTERM.
+
+**Файлы.** `compose.yaml`, `Dockerfile`, `.dockerignore`, `.env.example`, `src/service_runtime/`, точки запуска обоих сервисов, общие адаптеры Kafka, `integration_tests/test_compose_services.py` и модульные тесты. README содержит команды для проверяющего, локальные инструкции и настройки Aider перенесены в `docs/development.md`. Уточнены ARCHITECTURE.md и ADR-0003/0004.
+
+**Проверки.**
+
+- Qwen через Aider в формате `diff` подготовила черновики правил Docker-контекста и руководства разработчика. Codex проверил и довёл их до рабочего результата.
+- На Windows прошли `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy и 132 базовых теста. Покрыты 845 из 845 строк и 120 из 120 ветвлений. `docker compose config --quiet` и `git diff --check` прошли.
+- Прошёл набор из 61 интеграционного теста с реальными PostgreSQL и Kafka. Холодный сценарий проверяет readiness, HTTP 201, заказ и неопубликованную запись outbox отдельным подключением и переход того же заказа в терминальный статус после старта Kafka. Сценарий SIGTERM удерживает активные записи Order Service и Payment Service блокировками PostgreSQL, наблюдает сигнал по JSON-логам и проверяет завершение операций и восстановление после перезапуска.
+- Ручной прогон с остановленной Kafka и отсутствующим `kafka-init` вернул `200` для readiness и `201` для заказа `1702849d-9155-4abc-9d46-0155c0b2f0ae`. Отдельное соединение `psql` увидело `pending_payment` и пустой `published_at`. После старта Kafka и Payment Service тот же SQL-запрос вернул `paid` и заполненный `published_at`. Оба сервиса записали завершение lifespan при остановке.
+
+**Коммит.** Ветка `feature/mvp-080-compose-runtime`, `feat: run order and payment services with compose`.
+
+**Следующий шаг.** Ревью MVP-080. Следующий этап дорожной карты — MVP-090.

@@ -111,6 +111,7 @@ def create_database(
         max_overflow=0,
         pool_timeout=5,
         pool_pre_ping=True,
+        hide_parameters=True,
         connect_args={"connect_timeout": 5},
     )
     return engine, async_sessionmaker(engine, expire_on_commit=False)

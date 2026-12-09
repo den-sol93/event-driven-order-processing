@@ -35,7 +35,7 @@ requires = ["uv_build>=0.13.10,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["event_contracts", "kafka_consumer", "order_service", "outbox_publisher", "payment_service"]
+module-name = ["event_contracts", "kafka_consumer", "order_service", "outbox_publisher", "payment_service", "service_runtime"]
 
 [tool.ruff]
 target-version = "py315"

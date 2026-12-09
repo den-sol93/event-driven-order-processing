@@ -17,6 +17,7 @@ from event_contracts.schemas import Event
 
 CONSUMER_STOP_TIMEOUT = 5.0
 OFFSET_COMMIT_TIMEOUT = 5.0
+FETCH_POLL_SECONDS = 0.25
 logger = logging.getLogger(__name__)
 
 type ProcessEvent = Callable[[Event], Awaitable[None]]
@@ -102,8 +103,17 @@ class EventConsumer:
         self.topic = topic
         consumer.subscribe([topic], listener=self.assignment)  # type: ignore[no-untyped-call]
 
-    async def consume_one(self) -> None:
-        record = cast(EventRecord, await self.consumer.getone())
+    async def consume_one(self, stopping: asyncio.Event | None = None) -> None:
+        deadline = asyncio.timeout(None if stopping is None else FETCH_POLL_SECONDS)
+        try:
+            async with deadline:
+                record = cast(EventRecord, await self.consumer.getone())
+        except TimeoutError:
+            if deadline.expired():
+                return
+            raise
+        if stopping is not None and stopping.is_set():
+            return
         partition = TopicPartition(record.topic, record.partition)
         epoch = self.assignment.epoch
         self.assignment.require(partition, epoch)
@@ -235,23 +245,29 @@ async def _stop_consumer(
             raise cancellation
 
 
-async def run_consumer(create_session: Callable[[], EventConsumer]) -> None:
-    while True:
+async def run_consumer(
+    create_session: Callable[[], EventConsumer], stopping: asyncio.Event | None = None
+) -> None:
+    while stopping is None or not stopping.is_set():
         session = create_session()
         consumer = session.consumer
         cancellation = None
         try:
             await consumer.start()  # type: ignore[no-untyped-call]
-            while True:
-                await session.consume_one()
+            while stopping is None or not stopping.is_set():
+                await session.consume_one(stopping)
         except asyncio.CancelledError as error:
             cancellation = error
             raise
         except (KafkaError, SQLAlchemyError, TimeoutError, OwnershipLost) as error:
             reason = type(error).__name__
+        else:
+            return
         finally:
             session.assignment.retire()
             await _stop_consumer(consumer, cancellation)
+        if stopping is not None and stopping.is_set():
+            return
         logger.warning(
             "Consumer will rejoin from the confirmed position",
             extra={"reason": reason},

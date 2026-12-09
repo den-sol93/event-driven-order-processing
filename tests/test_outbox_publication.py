@@ -128,6 +128,21 @@ async def test_worker_idles_until_cancelled(
 
 
 @pytest.mark.asyncio
+async def test_worker_finalizes_in_flight_publication_on_shutdown(
+    message: OutboxMessage,
+) -> None:
+    store = MagicMock(spec=OutboxStore)
+    store.claim.return_value = message
+    store.mark_published.return_value = True
+    sender = MagicMock(spec=MessageSender)
+    stopping = asyncio.Event()
+    sender.send.side_effect = lambda *_: stopping.set()
+    await OutboxPublisher(store, sender, PublishPolicy()).run(stopping)
+    store.mark_published.assert_awaited_once_with(message)
+    store.claim.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_postgres_store_uses_a_new_transaction_for_each_operation(
     message: OutboxMessage,
 ) -> None:

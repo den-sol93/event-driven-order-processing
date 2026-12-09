@@ -1,12 +1,11 @@
 """Console entry point for Order Service."""
 
-import asyncio
 import os
 
 from sqlalchemy import make_url
-from uvicorn import Config, Server
 
 from order_service.http import create_app
+from service_runtime.http import serve
 
 
 def main() -> None:
@@ -14,13 +13,4 @@ def main() -> None:
         make_url(os.environ["ORDERS_DATABASE_URL"]),
         os.environ.get("KAFKA_BOOTSTRAP_SERVERS"),
     )
-    server = Server(
-        Config(
-            app,
-            host="127.0.0.1",
-            port=8000,
-            lifespan="on",
-            timeout_graceful_shutdown=10,
-        )
-    )
-    asyncio.run(server.serve(), loop_factory=asyncio.SelectorEventLoop)
+    serve(app, "order-service", os.environ.get("SERVICE_HOST", "127.0.0.1"), 8000)

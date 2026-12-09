@@ -1,5 +1,6 @@
 """Subscribe Order Service to payment results."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from aiokafka import AIOKafkaConsumer
@@ -43,12 +44,15 @@ class OrderResultConsumer(kafka.EventConsumer):
         super().__init__(consumer, process_event, readiness, topic=topic)
 
 
-async def run_result_consumer(address: str, apply: ApplyResult) -> None:
+async def run_result_consumer(
+    address: str, apply: ApplyResult, stopping: asyncio.Event | None = None
+) -> None:
     readiness = kafka.ConsumerReadiness()
     await kafka.run_consumer(
         lambda: OrderResultConsumer(
             kafka.create_consumer(address, group_id=ORDER_GROUP, client_id=ORDER_GROUP),
             apply,
             readiness,
-        )
+        ),
+        stopping,
     )

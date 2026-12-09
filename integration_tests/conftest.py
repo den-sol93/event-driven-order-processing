@@ -18,14 +18,16 @@ from testcontainers.compose import DockerCompose
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_compose(stand: DockerCompose, *args: str) -> subprocess.CompletedProcess[str]:
+def run_compose(
+    stand: DockerCompose, *args: str, timeout: float = 120
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [*stand.docker_compose_command(), *args],
         cwd=stand.context,
         check=True,
         text=True,
         capture_output=True,
-        timeout=120,
+        timeout=timeout,
     )
 
 
@@ -78,7 +80,10 @@ def stand(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DockerCompose]:
         env.setenv("PAYMENTS_DB_PORT", "0")
         env.setenv("KAFKA_PORT", str(kafka_port))
         with DockerCompose(
-            ROOT, compose_file_name="compose.yaml", env_file=str(env_file)
+            ROOT,
+            compose_file_name="compose.yaml",
+            env_file=str(env_file),
+            services=["orders-db", "payments-db", "kafka"],
         ) as stack:
             run_compose(stack, "run", "--rm", "-T", "kafka-init")
             yield stack

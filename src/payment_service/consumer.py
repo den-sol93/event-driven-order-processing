@@ -1,5 +1,6 @@
 """Subscribe Payment Service to order.created messages."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from aiokafka import AIOKafkaConsumer
@@ -46,8 +47,12 @@ class PaymentConsumer(kafka.EventConsumer):
 
 
 async def run_consumer(
-    address: str, process: ProcessOrder, readiness: kafka.ConsumerReadiness
+    address: str,
+    process: ProcessOrder,
+    readiness: kafka.ConsumerReadiness,
+    stopping: asyncio.Event | None = None,
 ) -> None:
     await kafka.run_consumer(
-        lambda: PaymentConsumer(create_consumer(address), process, readiness)
+        lambda: PaymentConsumer(create_consumer(address), process, readiness),
+        stopping,
     )
