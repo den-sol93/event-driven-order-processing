@@ -1,4 +1,4 @@
-"""Verify the reviewer Compose commands and real SIGTERM with work in flight."""
+"""Проверки команд Compose для проверяющего и сигнала SIGTERM при активных операциях."""
 
 import json
 import socket
@@ -281,7 +281,7 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                     order_pid = blocked_insert_pid(orders_db, "outbox")
                     assert order_pid is not None
                     started = time.monotonic()
-                    # The services explicitly declare SIGTERM as the Compose stop signal.
+                    # В конфигурации сервисов SIGTERM явно задан сигналом остановки Compose.
                     stopping = workers.submit(
                         run_compose,
                         stack,

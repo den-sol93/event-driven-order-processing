@@ -1,4 +1,4 @@
-"""PostgreSQL adapter for atomic application of payment results."""
+"""Адаптер PostgreSQL для атомарного применения результатов оплаты."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager

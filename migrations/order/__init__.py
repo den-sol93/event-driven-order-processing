@@ -1,1 +1,1 @@
-"""Order Service migration history."""
+"""История миграций Order Service."""

@@ -1,4 +1,4 @@
-"""Verify the Order Service application and HTTP contract."""
+"""Проверки прикладной логики и HTTP-контракта Order Service."""
 
 import asyncio
 import logging
@@ -167,7 +167,8 @@ def test_shutdown_withdraws_readiness_and_rejects_new_orders(
         check.side_effect = lambda _: app.state.lifecycle.stopping.set()
         assert client.get("/ready").status_code == 503
         assert client.get("/ready").status_code == 503
-        assert check.await_count == 2  # Startup and the probe interrupted by shutdown.
+        # Запуск и проверка готовности, прерванная при остановке.
+        assert check.await_count == 2
         assert client.get("/health").json() == {"status": "ok"}
         assert client.post("/orders", json=ORDER_REQUEST).status_code == 503
         execute.assert_not_awaited()

@@ -1,4 +1,4 @@
-"""PostgreSQL schema and transactions for the order service."""
+"""Схема PostgreSQL и транзакции Order Service."""
 
 import sqlalchemy as sa
 from sqlalchemy import CheckConstraint, Index, MetaData, func
@@ -98,7 +98,7 @@ Index(
 def create_database(
     url: sa.URL,
 ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
-    """Create async database engine and session factory."""
+    """Создание асинхронного движка БД и фабрики сессий."""
     engine = create_async_engine(
         url,
         pool_size=5,

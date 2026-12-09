@@ -1,1 +1,1 @@
-"""HTTP service lifecycle and structured logging."""
+"""Жизненный цикл HTTP-сервисов и структурированные логи."""

@@ -1,4 +1,4 @@
-"""Verify the order result transaction and its Kafka adapter."""
+"""Проверки транзакции применения результата к заказу и её адаптера Kafka."""
 
 from datetime import UTC, datetime
 from types import SimpleNamespace

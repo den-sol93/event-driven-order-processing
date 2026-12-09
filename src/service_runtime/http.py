@@ -1,4 +1,4 @@
-"""Run Uvicorn with service health and structured logging."""
+"""Запуск Uvicorn с проверкой живости сервиса и структурированными логами."""
 
 import asyncio
 import json

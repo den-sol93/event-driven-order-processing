@@ -1,4 +1,4 @@
-"""Payment Service composition root and readiness endpoint."""
+"""Сборка компонентов и проверка готовности Payment Service."""
 
 import asyncio
 import os

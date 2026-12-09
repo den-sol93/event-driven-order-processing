@@ -1,4 +1,4 @@
-"""Verify order transitions and committed positions with PostgreSQL and Kafka."""
+"""Проверки переходов состояния заказов и подтверждённых смещений с PostgreSQL и Kafka."""
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator

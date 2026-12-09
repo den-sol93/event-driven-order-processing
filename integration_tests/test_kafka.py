@@ -1,4 +1,4 @@
-"""Check topic provisioning and manual offset recovery with a real broker."""
+"""Проверки создания топиков и восстановления ручных смещений на реальном брокере."""
 
 import asyncio
 import uuid
@@ -78,7 +78,7 @@ def test_kafka_retains_records_and_group_offset_on_recreate(
 
 
 def consumer_for(address: str, topic: str) -> AIOKafkaConsumer:
-    # aiokafka 0.15 leaves client constructors untyped.
+    # В aiokafka 0.15 конструкторы клиентов не имеют аннотаций типов.
     return AIOKafkaConsumer(  # type: ignore[no-untyped-call]
         topic,
         bootstrap_servers=address,

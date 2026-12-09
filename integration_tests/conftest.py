@@ -1,4 +1,4 @@
-"""Run each integration session against its own Compose project."""
+"""Запуск каждого сеанса интеграционных тестов в отдельном проекте Compose."""
 
 import socket
 import subprocess

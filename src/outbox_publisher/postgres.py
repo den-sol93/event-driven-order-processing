@@ -1,4 +1,4 @@
-"""PostgreSQL store shared by both outbox publishers."""
+"""Общее хранилище PostgreSQL для издателей outbox обоих сервисов."""
 
 from datetime import timedelta
 from uuid import uuid4

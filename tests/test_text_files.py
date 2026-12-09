@@ -1,4 +1,4 @@
-"""Check encoding and line endings for repository text files."""
+"""Проверка кодировки и окончаний строк текстовых файлов репозитория."""
 
 import codecs
 import subprocess

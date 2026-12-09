@@ -1,4 +1,4 @@
-"""PostgreSQL schema and transactions for the payment service."""
+"""Схема PostgreSQL и транзакции Payment Service."""
 
 import sqlalchemy as sa
 from sqlalchemy import CheckConstraint, Index
@@ -104,7 +104,7 @@ processed_events = sa.Table(
 def create_database(
     url: sa.URL,
 ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
-    """Create async database engine and session factory."""
+    """Создание асинхронного движка БД и фабрики сессий."""
     engine = create_async_engine(
         url,
         pool_size=5,

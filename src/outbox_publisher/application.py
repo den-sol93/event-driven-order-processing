@@ -1,4 +1,4 @@
-"""Broker-independent outbox publication and retry policy."""
+"""Публикация outbox и политика повторов, независимые от брокера."""
 
 import asyncio
 import logging
@@ -13,7 +13,7 @@ DEFAULT_CLEANUP_TIMEOUT = 2.0
 
 
 class PublishUnavailable(Exception):
-    """The broker did not confirm delivery and the event can be retried."""
+    """Брокер не подтвердил доставку, поэтому отправку события можно повторить."""
 
 
 @dataclass(frozen=True, slots=True)

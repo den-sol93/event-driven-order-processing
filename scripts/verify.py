@@ -1,4 +1,4 @@
-"""Run repository checks with the current Python interpreter."""
+"""Запуск проверок репозитория текущим интерпретатором Python."""
 
 import subprocess
 import sys

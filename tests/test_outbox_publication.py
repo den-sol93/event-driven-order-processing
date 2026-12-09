@@ -1,4 +1,4 @@
-"""Unit checks for publication decisions, adapters and worker lifetimes."""
+"""Модульные проверки решений о публикации, адаптеров и жизненного цикла задач."""
 
 import asyncio
 import logging
@@ -275,7 +275,7 @@ async def test_hanging_kafka_cleanup_keeps_retry_and_leaves_no_tasks(
             finished.append(phase)
 
     async def stop() -> None:
-        # aiokafka stop starts a flush and waits without owning its cancellation.
+        # В aiokafka метод stop запускает отправку накопленных данных и ждёт её без управления отменой.
         flushed.append(asyncio.create_task(flush_ready.wait()))
         try:
             await asyncio.wait(flushed)

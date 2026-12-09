@@ -1,4 +1,4 @@
-"""Verify both migration histories and transaction behavior on PostgreSQL."""
+"""Проверки обеих цепочек миграций и поведения транзакций в PostgreSQL."""
 
 import asyncio
 from collections.abc import Callable, Iterator
@@ -424,7 +424,7 @@ def test_payment_order_id_is_unique(database: DatabaseCase) -> None:
     try:
         order_id = uuid4()
         with pytest.raises(IntegrityError) as failure, engine.begin() as connection:
-            # Different primary keys ensure only order_id can cause the conflict.
+            # Разные первичные ключи гарантируют, что конфликт возможен только по order_id.
             connection.execute(
                 database.entity.insert(),
                 entity_values(database.entity, uuid4(), order_id),

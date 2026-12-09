@@ -1,4 +1,4 @@
-"""Round trips and validation errors for the version 1 Kafka wire format."""
+"""Проверки сериализации, десериализации и ошибок валидации формата v1 для Kafka."""
 
 import json
 

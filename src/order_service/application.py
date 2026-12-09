@@ -1,4 +1,4 @@
-"""Order creation and retrieval through a transaction port."""
+"""Создание и получение заказа через порт транзакций."""
 
 import logging
 from collections.abc import Callable

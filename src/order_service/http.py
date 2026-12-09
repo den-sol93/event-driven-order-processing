@@ -1,4 +1,4 @@
-"""HTTP endpoints and resource ownership for Order Service."""
+"""HTTP-эндпоинты и управление ресурсами Order Service."""
 
 import asyncio
 from collections.abc import AsyncIterator

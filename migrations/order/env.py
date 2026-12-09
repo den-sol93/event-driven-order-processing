@@ -1,4 +1,4 @@
-"""Run Alembic migrations against the order database."""
+"""Применение миграций Alembic к базе заказов."""
 
 from os import environ
 

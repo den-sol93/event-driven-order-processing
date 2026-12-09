@@ -1,4 +1,4 @@
-"""Compose the publisher with one service's database and Kafka."""
+"""Подключение издателя к базе данных сервиса и Kafka."""
 
 import asyncio
 

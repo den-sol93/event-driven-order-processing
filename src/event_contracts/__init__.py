@@ -1,1 +1,1 @@
-"""Versioned contracts for events exchanged between services."""
+"""Версионированные контракты событий для обмена между сервисами."""

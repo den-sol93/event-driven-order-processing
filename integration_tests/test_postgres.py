@@ -1,4 +1,4 @@
-"""Compatibility checks for the two PostgreSQL services."""
+"""Проверки совместимости с PostgreSQL для обоих сервисов."""
 
 import asyncio
 

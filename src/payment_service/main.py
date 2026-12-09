@@ -1,4 +1,4 @@
-"""Start the publisher for the Payment Service outbox."""
+"""Запуск издателя outbox для Payment Service."""
 
 import asyncio
 import os

@@ -1,4 +1,4 @@
-"""PostgreSQL adapter for order transactions."""
+"""Адаптер PostgreSQL для транзакций с заказами."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager

@@ -1,4 +1,4 @@
-"""Console entry point for Order Service."""
+"""Консольная точка входа Order Service."""
 
 import os
 

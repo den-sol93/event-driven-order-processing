@@ -1,4 +1,4 @@
-"""Verify payment transactions and consumer offsets using PostgreSQL and Kafka."""
+"""Проверки транзакций оплаты и смещений потребителя с PostgreSQL и Kafka."""
 
 import asyncio
 import multiprocessing
@@ -672,8 +672,8 @@ def test_rebalance_during_driver_commit_fences_inflight_request(case: Case) -> N
             inflight: list[asyncio.Task[object]] = []
 
             async with connected(case, service.process, client_id="z-original") as old:
-                # Inject the delay after aiokafka builds its generation-bound
-                # request, inside the driver's own shielded commit attempt.
+                # Вставляем задержку внутри защищённой попытки commit после того,
+                # как aiokafka сформировал запрос с номером поколения группы.
                 coordinator = getattr(old.consumer, "_coordinator")
                 send_request = coordinator._send_req
 

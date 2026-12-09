@@ -1,4 +1,4 @@
-"""Subscribe Payment Service to order.created messages."""
+"""Подписка Payment Service на сообщения order.created."""
 
 import asyncio
 from collections.abc import Awaitable, Callable

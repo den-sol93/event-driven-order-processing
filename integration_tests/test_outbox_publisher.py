@@ -1,4 +1,4 @@
-"""Verify outbox delivery and recovery using PostgreSQL and Kafka."""
+"""Проверки доставки из outbox и восстановления с PostgreSQL и Kafka."""
 
 import asyncio
 import socket
@@ -107,7 +107,7 @@ async def insert_event(
     *,
     topic: str | None = None,
 ) -> bytes:
-    # Keep a noncanonical but valid encoding to detect accidental reserialization.
+    # Используем допустимое представление с нестандартным форматированием, чтобы заметить повторную сериализацию.
     payload = b" " + encode_event(event) + b"\n"
     async with engine.begin() as conn:
         await conn.execute(

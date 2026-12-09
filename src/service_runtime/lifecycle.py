@@ -1,4 +1,4 @@
-"""Own service workers and drain their active work on shutdown."""
+"""Управление фоновыми задачами и завершение начатой работы при остановке."""
 
 import asyncio
 import logging

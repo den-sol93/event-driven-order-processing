@@ -1,4 +1,4 @@
-# Local environment and generated files
+# Локальное окружение и сгенерированные файлы
 .idea/
 .venv/
 __pycache__/
@@ -18,3 +18,15 @@ aider*.yml
 aider*.yaml
 aider*.history
 aider-chat.history.md
+
+# Локальная документация проекта
+/docs/adr/
+/docs/defense.md
+/docs/demo.md
+/docs/development.md
+/docs/event-contracts-v1.md
+/docs/recovery.md
+/AGENTS.md
+/ARCHITECTURE.md
+/PROGRESS.md
+/ROADMAP.md

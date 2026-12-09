@@ -1,4 +1,4 @@
-"""Verify payment decisions, the Kafka boundary, and runtime resource ownership."""
+"""Проверки решений об оплате, взаимодействия с Kafka и управления ресурсами."""
 
 import asyncio
 from threading import Event
@@ -482,7 +482,7 @@ async def test_external_cancel_during_stop_is_deferred_and_propagated(
         await entered.wait()
         assert not readiness.ready
         task.cancel("external cancellation")
-        # Give the owner a turn to observe cancellation while stop is still blocked.
+        # Даём владельцу задачи обработать отмену, пока stop заблокирован.
         await asyncio.sleep(0)
         assert not task.done()
         release.set()

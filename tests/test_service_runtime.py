@@ -1,4 +1,4 @@
-"""Verify the common service logging and server lifecycle."""
+"""Проверки общего журнала сервисов и жизненного цикла сервера."""
 
 import asyncio
 import json

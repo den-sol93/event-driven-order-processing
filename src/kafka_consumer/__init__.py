@@ -1,1 +1,1 @@
-"""Shared Kafka consumer infrastructure."""
+"""Общая инфраструктура потребителей Kafka."""

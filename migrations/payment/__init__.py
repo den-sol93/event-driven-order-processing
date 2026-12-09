@@ -1,1 +1,1 @@
-"""Payment Service migration history."""
+"""История миграций Payment Service."""

@@ -1,4 +1,4 @@
-"""Verify the Order Service HTTP contract on PostgreSQL without Kafka."""
+"""Проверки HTTP-контракта Order Service с PostgreSQL при отключённой Kafka."""
 
 import asyncio
 import socket

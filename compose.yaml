@@ -1,4 +1,4 @@
-# Local Order Service and Payment Service stack.
+# Локальный стенд Order Service и Payment Service.
 x-app: &app
   build: .
 

@@ -1,1 +1,1 @@
-"""Alembic environments for the two service databases."""
+"""Окружения Alembic для баз данных обоих сервисов."""

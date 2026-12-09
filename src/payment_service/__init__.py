@@ -1,1 +1,1 @@
-"""Payment Service application package."""
+"""Прикладной пакет Payment Service."""

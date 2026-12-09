@@ -23,5 +23,8 @@ jobs:
       - run: uv sync --locked
       - run: uv lock --check
       - run: uv run --no-sync --offline --no-python-downloads python scripts/verify.py
+      - name: Демо восстановления Kafka
+        if: runner.os == 'Linux'
+        run: uv run --no-sync --offline --no-python-downloads python scripts/defense_demo.py
       - if: runner.os == 'Linux'
         run: uv run --no-sync --offline --no-python-downloads python -m pytest -q integration_tests

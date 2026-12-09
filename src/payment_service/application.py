@@ -1,4 +1,4 @@
-"""Payment simulation and idempotent application of an order request."""
+"""Симуляция оплаты и идемпотентная обработка запроса на заказ."""
 
 import asyncio
 import logging

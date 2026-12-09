@@ -1,1 +1,1 @@
-"""Order Service application package."""
+"""Прикладной пакет Order Service."""

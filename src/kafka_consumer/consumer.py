@@ -1,4 +1,4 @@
-"""Validate Kafka records and confirm offsets after the service commits."""
+"""Валидация записей Kafka и подтверждение смещений после коммита сервиса."""
 
 import asyncio
 import logging
@@ -30,15 +30,15 @@ class ConsumerReadiness:
 
 
 class OwnershipLost(Exception):
-    """The record no longer belongs to the assignment under which it was read."""
+    """Назначение партиций, в рамках которого была прочитана запись, устарело."""
 
 
 class ConsumerShutdownError(RuntimeError):
-    """The Kafka consumer did not complete its local shutdown."""
+    """Потребитель Kafka не завершил локальную остановку."""
 
 
 class BlockPartition(Exception):
-    """The record requires intervention before its partition can advance."""
+    """Для продвижения партиции запись требует вмешательства."""
 
 
 class Assignment(ConsumerRebalanceListener):
@@ -56,8 +56,8 @@ class Assignment(ConsumerRebalanceListener):
         self.partitions.clear()
         self.readiness.ready = False
         if self.pending_commit is not None:
-            # Cancel retries. A shielded request already built by aiokafka
-            # carries its original generation and is fenced by the broker.
+            # Отменяем повторы. Уже сформированный защищённый запрос aiokafka
+            # сохраняет исходное поколение, поэтому брокер отклонит его при смене поколения.
             self.pending_commit.cancel()
 
     def on_partitions_assigned(self, assigned: Collection[TopicPartition]) -> None:
@@ -77,7 +77,7 @@ class Assignment(ConsumerRebalanceListener):
 
 
 def create_consumer(address: str, *, group_id: str, client_id: str) -> AIOKafkaConsumer:
-    # aiokafka 0.15 leaves client APIs untyped.
+    # В aiokafka 0.15 клиентский API не имеет аннотаций типов.
     return AIOKafkaConsumer(  # type: ignore[no-untyped-call]
         bootstrap_servers=address,
         group_id=group_id,
@@ -224,7 +224,7 @@ async def _stop_consumer(
     deadline = loop.time() + CONSUMER_STOP_TIMEOUT
     stop = asyncio.create_task(consumer.stop())  # type: ignore[no-untyped-call]
     try:
-        # Waiting separately keeps the deadline even if stop suppresses cancellation.
+        # Отдельное ожидание сохраняет дедлайн, даже если stop подавит отмену.
         while True:
             try:
                 await asyncio.wait((stop,), timeout=max(0.0, deadline - loop.time()))

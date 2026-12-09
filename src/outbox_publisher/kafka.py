@@ -1,4 +1,4 @@
-"""Kafka producer with acknowledgement and bounded delivery attempts."""
+"""Издатель Kafka с подтверждением доставки и ограниченным временем попытки."""
 
 import asyncio
 import logging
@@ -29,7 +29,7 @@ class KafkaSender:
     async def send(self, topic: str, key: bytes, payload: bytes) -> None:
         try:
             if self._producer is None:
-                # aiokafka 0.15 leaves client constructors untyped.
+                # В aiokafka 0.15 конструкторы клиентов не имеют аннотаций типов.
                 self._producer = AIOKafkaProducer(  # type: ignore[no-untyped-call]
                     bootstrap_servers=self._bootstrap_servers,
                     acks="all",
@@ -56,7 +56,7 @@ class KafkaSender:
     async def close(self) -> None:
         if self._producer is not None:
             producer, self._producer = self._producer, None
-            # Join this finite cleanup task even if the caller is cancelled again.
+            # Дожидаемся ограниченной по времени очистки даже при повторной отмене вызова.
             cleanup = asyncio.create_task(self._close_producer(producer))
             cancellation = None
             try:
@@ -88,10 +88,11 @@ class KafkaSender:
     async def _force_close(
         producer: AIOKafkaProducer, sender_deadline: float, deadline: float
     ) -> None:
-        # aiokafka 0.15.0 has no public abort. stop() flushes idempotent batches
-        # and marks the producer closed before flushing. Once a bounded stop
-        # fails, join the sender before failing pending batches so it cannot
-        # requeue them. Failing the batches also unblocks stop()'s flush task.
+        # В aiokafka 0.15.0 нет публичного метода аварийной остановки. Метод stop()
+        # помечает издателя закрытым и ждёт отправки идемпотентных пакетов.
+        # После сбоя ограниченного по времени stop() останавливаем отправитель,
+        # затем завершаем ожидающие пакеты с ошибкой. Отправитель уже не сможет
+        # вернуть их в очередь, а задача отправки внутри stop() разблокируется.
         try:
             with suppress(TimeoutError):
                 async with asyncio.timeout_at(sender_deadline):

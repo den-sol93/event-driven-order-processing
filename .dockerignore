@@ -1,4 +1,4 @@
-# Runtime build context
+# Контекст сборки образа сервисов
 *
 !Dockerfile
 !.dockerignore

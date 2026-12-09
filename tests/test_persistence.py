@@ -1,4 +1,4 @@
-"""Verify the bounded async pool and transaction factory for both services."""
+"""Проверки ограниченного асинхронного пула и фабрики транзакций обоих сервисов."""
 
 from collections.abc import Callable
 

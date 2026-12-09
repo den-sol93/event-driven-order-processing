@@ -1,4 +1,4 @@
-"""Run Alembic migrations against the payment database."""
+"""Применение миграций Alembic к базе платежей."""
 
 from os import environ
 

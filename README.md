@@ -2,7 +2,7 @@
 
 Выпускной проект курса Python Developer Professional OTUS. Система принимает заказы, асинхронно имитирует оплату и возвращает итоговый статус. Проект исследует, как транзакции PostgreSQL, Transactional Outbox и Idempotent Consumer позволяют пережить недоступность Kafka и повторную доставку событий.
 
-Стенд поднимает оба сервиса, две PostgreSQL и Kafka. [Дорожная карта](ROADMAP.md) описывает следующие этапы проекта.
+Стенд поднимает оба сервиса, две базы PostgreSQL и Kafka.
 
 ## Как устроен MVP
 
@@ -11,13 +11,9 @@
 3. Payment Service обрабатывает событие, записывает результат симуляции и создаёт `payment.completed` или `payment.failed` в своей PostgreSQL.
 4. Order Service получает результат и обновляет заказ. Оба потребителя подтверждают смещение после локального коммита, а повторные события распознают по `event_id`.
 
-[Архитектура](ARCHITECTURE.md) · [Матрица отказов и восстановление](docs/recovery.md) · [Решения (ADR)](docs/adr/) · [Контракты событий v1](docs/event-contracts-v1.md) · [Текущее состояние](PROGRESS.md)
-
-Для защиты подготовлены [конспект](docs/defense.md) и [сценарий демо с замерами](docs/demo.md).
-
 ## Запуск стенда
 
-Для проверки из чистого checkout клонируй `main` из отдельного каталога. Потребуется доступ к репозиторию на чтение.
+Для проверки из чистого checkout клонируй `main` из отдельного каталога.
 
 ```text
 git clone --branch main https://github.com/den-sol93/event-driven-order-processing.git
@@ -43,6 +39,24 @@ curl -i http://127.0.0.1:8000/orders/<order_id>
 ```
 
 `POST /orders` возвращает `201` после коммита, включая `order_id`, `correlation_id`, сумму, валюту, статус `pending_payment` и время создания. Сумма задаётся целым числом от 1 до 2⁶³−1 в минимальных денежных единицах. Допустимые валюты — `RUB`, `USD` и `EUR`. Ошибки валидации возвращают `422`, неизвестный UUID — `404`. Симулятор выдаёт успех для чётного числового значения `order_id` и отказ `simulated_decline` для нечётного. Повторный GET покажет `paid` или `payment_failed`.
+
+## Демо отказа и восстановления
+
+Из корня проекта в Windows или Linux запусти Docker Engine и выполни команду с Python из `.python-version`.
+
+```text
+python scripts/defense_demo.py
+```
+
+Демо использует стандартную библиотеку Python и Docker Compose. Освободи порты `8000`, `8001`, `19092`, `25432` и `25433`, если они заняты другим стендом. Скрипт использует настройки из `.env.example`, создаёт отдельный проект Compose и удаляет его контейнеры и тома после запуска, в том числе при ошибке.
+
+| Этап (поле `stage`) | Что показывает строка JSON |
+|---|---|
+| `normal` | HTTP `201 pending_payment`, итоговый GET для того же заказа, заполненный `published_at` и подтверждённое Kafka-смещение |
+| `broker_stopped` | Kafka остановлена. Order Service отвечает `200` на `/ready` и `201` на новый заказ. PostgreSQL показывает `pending_payment` и `published_at: null` |
+| `recovered` | После запуска Kafka второй заказ получает итоговый статус. `order_id`, `event_id` и `correlation_id` прежние, `published_at` заполнен, смещение подтверждено |
+
+В `kafka` указаны партиция и offset события `order.created`, а также позиция группы `payment-service.v1` до и после обработки. Подтверждённая позиция соответствует следующему offset. Значение `null` в `committed_before` означает, что группа ещё ничего не подтвердила в этой партиции. Поля с суффиксом `_ms` показывают время на стороне клиента. Замер восстановления включает запуск брокера и ожидание Docker healthcheck. В каждом условии выполняется один заказ, поэтому значения описывают конкретный прогон стенда.
 
 ### Холодный старт без Kafka
 
@@ -86,4 +100,14 @@ curl -i http://127.0.0.1:8000/orders/<order_id>
 
 Compose публикует все порты только на loopback. Учётные данные в примере предназначены для локального стенда.
 
-Команды локальной разработки, полной проверки и настройки Aider собраны в [руководстве разработчика](docs/development.md). Правила внесения изменений описаны в [AGENTS.md](AGENTS.md).
+## Проверки
+
+```text
+uv python install
+uv sync --locked
+uv lock --check
+uv run --no-sync --offline --no-python-downloads python scripts/verify.py
+uv run --no-sync --offline --no-python-downloads python -m pytest -q integration_tests
+```
+
+Для интеграционных тестов нужны Docker Engine с Linux-контейнерами и Docker Compose. GitHub Actions выполняет базовые проверки на Windows и Ubuntu, а интеграции и демо на Ubuntu.

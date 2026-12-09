@@ -1,1 +1,1 @@
-"""Shared outbox publication for both services."""
+"""Общий механизм публикации outbox для обоих сервисов."""

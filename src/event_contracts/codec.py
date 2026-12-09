@@ -1,4 +1,4 @@
-"""Kafka routing and JSON encoding for versioned events."""
+"""Маршрутизация Kafka и кодирование версионированных событий в JSON."""
 
 from pydantic import TypeAdapter
 
@@ -11,22 +11,22 @@ _event_adapter: TypeAdapter[Event] = TypeAdapter(Event)
 
 
 def decode_event(data: bytes) -> Event:
-    """Decode Kafka event bytes into typed Event."""
+    """Преобразование байтов события Kafka в типизированный Event."""
     return _event_adapter.validate_json(data)
 
 
 def encode_event(event: Event) -> bytes:
-    """Encode typed Event into Kafka JSON bytes."""
+    """Кодирование типизированного Event в байты JSON для Kafka."""
     return _event_adapter.dump_json(event)
 
 
 def event_key(event: Event) -> bytes:
-    """Encode event key as ASCII bytes from order_id."""
+    """Кодирование ключа события из order_id в байты ASCII."""
     return str(event.order_id).encode("ascii")
 
 
 def event_topic(event: Event) -> str:
-    """Return Kafka topic for event type."""
+    """Выбор топика Kafka по типу события."""
     if isinstance(event, OrderCreated):
         return ORDERS_TOPIC
     return PAYMENTS_TOPIC

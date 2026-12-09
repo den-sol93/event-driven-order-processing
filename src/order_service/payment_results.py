@@ -1,4 +1,4 @@
-"""Apply payment results and record their processing in one transaction."""
+"""Применение результатов оплаты и сохранение маркера в одной транзакции."""
 
 import logging
 from collections.abc import Callable
@@ -23,7 +23,7 @@ class PaymentResult:
 
 
 class UnknownOrder(Exception):
-    """The result refers to a missing order."""
+    """Результат относится к отсутствующему заказу."""
 
 
 class ResultTransaction(Protocol):
