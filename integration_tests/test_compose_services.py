@@ -1,0 +1,310 @@
+"""Verify the reviewer Compose commands and real SIGTERM with work in flight."""
+
+import json
+import socket
+import subprocess
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from conftest import ROOT, run_compose
+from httpx2 import Client
+from sqlalchemy import URL, Engine, create_engine, select, text
+from sqlalchemy.pool import NullPool
+from testcontainers.compose import DockerCompose
+
+from event_contracts.codec import decode_event
+from event_contracts.schemas import OrderCreated
+from order_service.persistence import orders, outbox
+from payment_service import persistence as payment_db
+
+ORDER_BODY = {"amount_minor": 1250, "currency": "RUB"}
+
+
+@pytest.fixture
+def application_stack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[DockerCompose]:
+    env_file = tmp_path / "empty.env"
+    env_file.touch()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        kafka_port = listener.getsockname()[1]
+    monkeypatch.setenv("COMPOSE_PROJECT_NAME", f"order-app-test-{uuid4().hex}")
+    monkeypatch.setenv("COMPOSE_PROFILES", "")
+    for var in (
+        "ORDER_SERVICE_PORT",
+        "PAYMENT_SERVICE_PORT",
+        "ORDERS_DB_PORT",
+        "PAYMENTS_DB_PORT",
+    ):
+        monkeypatch.setenv(var, "0")
+    monkeypatch.setenv("KAFKA_PORT", str(kafka_port))
+    for var in (
+        "ORDERS_DATABASE_URL",
+        "PAYMENTS_DATABASE_URL",
+        "KAFKA_BOOTSTRAP_SERVERS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    stack = DockerCompose(
+        ROOT, compose_file_name="compose.yaml", env_file=str(env_file)
+    )
+    try:
+        yield stack
+    finally:
+        run_compose(stack, "down", "--volumes", "--remove-orphans")
+
+
+def up(stack: DockerCompose, *services: str) -> None:
+    run_compose(
+        stack,
+        "up",
+        "--build",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "90",
+        *services,
+        timeout=300,
+    )
+
+
+def client(stack: DockerCompose, service: str, port: int) -> Client:
+    mapped = stack.get_service_port(service, port)
+    assert mapped is not None
+    return Client(base_url=f"http://127.0.0.1:{mapped}", timeout=15, trust_env=False)
+
+
+def observer(stack: DockerCompose, role: str) -> Engine:
+    port = stack.get_service_port(f"{role}-db", 5432)
+    assert port is not None
+    return create_engine(
+        URL.create(
+            "postgresql+psycopg",
+            username=role,
+            password=role,
+            host="127.0.0.1",
+            port=port,
+            database=role,
+        ),
+        poolclass=NullPool,
+        connect_args={"connect_timeout": 5},
+    )
+
+
+def wait_until(
+    check: Callable[[], bool], description: str, *, seconds: float = 20
+) -> None:
+    deadline = time.monotonic() + seconds
+    while not check():
+        assert time.monotonic() < deadline, description
+        time.sleep(0.1)
+
+
+def terminal(http: Client, order_id: UUID) -> bool:
+    response = http.get(f"/orders/{order_id}")
+    assert response.status_code == 200
+    return response.json()["status"] in {"paid", "payment_failed"}
+
+
+def logs(stack: DockerCompose, service: str) -> list[dict[str, object]]:
+    result = run_compose(stack, "logs", "--no-color", "--no-log-prefix", service)
+    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def test_order_cold_start_and_same_order_recovers(
+    application_stack: DockerCompose,
+) -> None:
+    stack = application_stack
+    up(stack, "kafka")
+    run_compose(stack, "stop", "kafka")
+    up(stack, "order-service")
+    original = run_compose(stack, "ps", "-q", "order-service").stdout.strip()
+    assert original
+    stopped = run_compose(stack, "ps", "--status", "exited", "-q", "kafka")
+    assert stopped.stdout.strip()
+    assert not run_compose(stack, "ps", "--all", "-q", "kafka-init").stdout.strip()
+
+    database = observer(stack, "orders")
+    try:
+        with client(stack, "order-service", 8000) as http:
+            assert http.get("/health").json() == {"status": "ok"}
+            assert http.get("/ready").status_code == 200
+            response = http.post("/orders", json=ORDER_BODY)
+            assert response.status_code == 201
+            order_id = UUID(response.json()["order_id"])
+            with database.connect() as conn:
+                status = conn.scalar(
+                    select(orders.c.status).where(orders.c.id == order_id)
+                )
+                entry = (
+                    conn.execute(select(outbox).where(outbox.c.order_id == order_id))
+                    .mappings()
+                    .one()
+                )
+                event = decode_event(entry.payload)
+                assert isinstance(event, OrderCreated)
+                assert status == "pending_payment" and entry.published_at is None
+                assert event.event_id == entry.event_id and event.order_id == order_id
+                assert str(event.correlation_id) == response.json()["correlation_id"]
+            up(stack, "payment-service")
+            assert (
+                run_compose(stack, "ps", "-q", "order-service").stdout.strip()
+                == original
+            )
+            wait_until(
+                lambda: terminal(http, order_id),
+                "original order did not reach a terminal status",
+            )
+            with database.connect() as conn:
+                assert (
+                    conn.scalar(
+                        select(outbox.c.published_at).where(
+                            outbox.c.event_id == event.event_id
+                        )
+                    )
+                    is not None
+                )
+    finally:
+        database.dispose()
+
+
+def is_waiting_for_insert(engine: Engine, table: str) -> bool:
+    with engine.connect() as conn:
+        return bool(
+            conn.scalar(
+                text(
+                    "SELECT EXISTS (SELECT FROM pg_locks AS locks "
+                    "JOIN pg_stat_activity AS activity USING (pid) "
+                    "WHERE locks.relation = to_regclass(:table) "
+                    "AND locks.mode = 'RowExclusiveLock' AND NOT locks.granted "
+                    "AND activity.query LIKE :query)"
+                ),
+                {"table": table, "query": f"INSERT INTO {table}%"},
+            )
+        )
+
+
+def assert_stopped(stack: DockerCompose, service: str) -> None:
+    container = run_compose(stack, "ps", "--all", "-q", service).stdout.strip()
+    assert container
+    state = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .State}}", container],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=10,
+    )
+    info = json.loads(state.stdout)
+    assert not info["Running"] and not info["OOMKilled"]
+    assert info["ExitCode"] in {0, 143}
+    entries = logs(stack, service)
+    assert any(entry["action"] == "Application shutdown complete." for entry in entries)
+    assert all(entry["service"] == service for entry in entries)
+
+
+def test_compose_one_command_and_sigterm_drains_active_work(
+    application_stack: DockerCompose,
+) -> None:
+    stack = application_stack
+    up(stack)
+    orders_db, payments_db = observer(stack, "orders"), observer(stack, "payments")
+    try:
+        with (
+            client(stack, "order-service", 8000) as http,
+            client(stack, "payment-service", 8001) as pay,
+        ):
+            assert http.get("/ready").status_code == 200
+            assert pay.get("/ready").status_code == 200
+            assert pay.get("/health").json() == {"status": "ok"}
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                with payments_db.begin() as pay_lock, orders_db.begin() as order_lock:
+                    pay_lock.exec_driver_sql("LOCK TABLE payments IN SHARE MODE")
+                    seed = http.post("/orders", json=ORDER_BODY)
+                    assert seed.status_code == 201
+                    seed_id = UUID(seed.json()["order_id"])
+                    wait_until(
+                        lambda: is_waiting_for_insert(payments_db, "payments"),
+                        "Payment Service did not reach insert",
+                    )
+                    order_lock.exec_driver_sql("LOCK TABLE outbox IN SHARE MODE")
+                    request = workers.submit(http.post, "/orders", json=ORDER_BODY)
+                    wait_until(
+                        lambda: is_waiting_for_insert(orders_db, "outbox"),
+                        "Order Service did not reach outbox insert",
+                    )
+                    started = time.monotonic()
+                    # The services explicitly declare SIGTERM as the Compose stop signal.
+                    stopping = workers.submit(
+                        run_compose,
+                        stack,
+                        "stop",
+                        "order-service",
+                        "payment-service",
+                        timeout=25,
+                    )
+                    wait_until(
+                        lambda: all(
+                            any(
+                                entry["action"] == "Shutting down"
+                                for entry in logs(stack, service)
+                            )
+                            for service in ("order-service", "payment-service")
+                        ),
+                        "SIGTERM did not reach both HTTP servers",
+                        seconds=4,
+                    )
+                response = request.result(timeout=10)
+                assert response.status_code == 201
+                second_id = UUID(response.json()["order_id"])
+                stopping.result(timeout=21)
+                assert time.monotonic() - started < 20
+            assert_stopped(stack, "order-service")
+            assert_stopped(stack, "payment-service")
+            with orders_db.connect() as conn:
+                assert (
+                    conn.scalar(select(orders.c.id).where(orders.c.id == second_id))
+                    == second_id
+                )
+                assert conn.scalar(
+                    select(outbox.c.event_id).where(outbox.c.order_id == second_id)
+                )
+            with payments_db.connect() as conn:
+                assert (
+                    conn.scalar(
+                        select(payment_db.payments.c.order_id).where(
+                            payment_db.payments.c.order_id == seed_id
+                        )
+                    )
+                    == seed_id
+                )
+                assert conn.scalar(
+                    select(payment_db.outbox.c.event_id).where(
+                        payment_db.outbox.c.order_id == seed_id
+                    )
+                )
+            for name, action, order in (
+                ("order-service", "Order created", seed_id),
+                ("payment-service", "Payment result committed", seed_id),
+            ):
+                entry = next(
+                    item
+                    for item in logs(stack, name)
+                    if item["action"] == action and item["order_id"] == str(order)
+                )
+                assert entry["correlation_id"] == seed.json()["correlation_id"]
+                assert entry["event_id"] and entry["time"] and entry["level"] == "INFO"
+            up(stack, "order-service", "payment-service")
+            with client(stack, "order-service", 8000) as restarted:
+                wait_until(
+                    lambda: (
+                        terminal(restarted, seed_id) and terminal(restarted, second_id)
+                    ),
+                    "in-flight orders did not recover",
+                )
+    finally:
+        orders_db.dispose()
+        payments_db.dispose()

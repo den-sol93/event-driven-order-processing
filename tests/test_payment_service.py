@@ -165,6 +165,82 @@ async def test_consumer_confirms_only_after_process_returns(
 
 
 @pytest.mark.asyncio
+async def test_consumer_drains_in_flight_record_and_commits_before_stop(
+    client: MagicMock,
+) -> None:
+    stopping, in_flight, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def process(_: OrderRequest) -> None:
+        in_flight.set()
+        await release.wait()
+
+    adapter = PaymentConsumer(client, process, ConsumerReadiness())
+    adapter.assignment.on_partitions_assigned({PARTITION})
+
+    def assert_committed() -> None:
+        client.commit.assert_awaited_once_with({PARTITION: 9})
+
+    client.stop.side_effect = assert_committed
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        group.create_task(kafka.run_consumer(lambda: adapter, stopping))
+        await in_flight.wait()
+        stopping.set()
+        client.commit.assert_not_awaited()
+        client.stop.assert_not_awaited()
+        release.set()
+    client.getone.assert_awaited_once()
+    client.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_consumer_stops_after_start_failure_during_shutdown(
+    client: MagicMock,
+) -> None:
+    stopping = asyncio.Event()
+
+    def fail() -> None:
+        stopping.set()
+        raise KafkaConnectionError("broker unavailable")
+
+    client.start.side_effect = fail
+    adapter = PaymentConsumer(client, AsyncMock(), ConsumerReadiness())
+    factory = MagicMock(return_value=adapter)
+    await kafka.run_consumer(factory, stopping)
+    await kafka.run_consumer(factory, stopping)
+    factory.assert_called_once_with()
+    client.stop.assert_awaited_once()
+    client.getone.assert_not_awaited()
+    client.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_consumer_poll_never_processes_a_record_after_shutdown(
+    client: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kafka, "FETCH_POLL_SECONDS", 0.01)
+    stopping = asyncio.Event()
+    process = AsyncMock()
+    adapter = PaymentConsumer(client, process, ConsumerReadiness())
+
+    client.getone.side_effect = asyncio.Event().wait
+    await adapter.consume_one(stopping)
+
+    client.getone.side_effect = TimeoutError("driver error")
+    with pytest.raises(TimeoutError, match="driver error"):
+        await adapter.consume_one(stopping)
+
+    def fetch_during_shutdown() -> object:
+        stopping.set()
+        return client.getone.return_value
+
+    client.getone.side_effect = fetch_during_shutdown
+    await adapter.consume_one(stopping)
+    process.assert_not_awaited()
+    client.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("problem", ["topic", "missing", "malformed", "type", "key"])
 async def test_invalid_records_are_paused_and_logged(
     client: MagicMock,
@@ -443,19 +519,17 @@ def test_payment_app_readiness_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> 
     consumer_started, workers_stopped = Event(), set[str]()
     states: list[ConsumerReadiness] = []
 
-    async def consume(_: str, __: object, readiness: ConsumerReadiness) -> None:
+    async def consume(
+        _: str, __: object, readiness: ConsumerReadiness, stopping: asyncio.Event
+    ) -> None:
         states.append(readiness)
         consumer_started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            workers_stopped.add("consumer")
+        await stopping.wait()
+        workers_stopped.add("consumer")
 
-    async def publish(*_: object) -> None:
-        try:
-            await asyncio.Event().wait()
-        finally:
-            workers_stopped.add("publisher")
+    async def publish(_: object, __: object, ___: str, stopping: asyncio.Event) -> None:
+        await stopping.wait()
+        workers_stopped.add("publisher")
 
     def dispose() -> None:
         assert workers_stopped == {"consumer", "publisher"}
@@ -471,6 +545,9 @@ def test_payment_app_readiness_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> 
         assert http.get("/ready").status_code == 503
         states[0].ready = True
         assert http.get("/ready").json() == {"status": "ready"}
+        connection.execute.side_effect = lambda _: setattr(states[0], "ready", False)
+        assert http.get("/ready").status_code == 503
+        states[0].ready = True
         connection.execute.side_effect = OperationalError(
             None, None, OSError("database unavailable")
         )
@@ -518,17 +595,14 @@ def test_payment_console(monkeypatch: pytest.MonkeyPatch) -> None:
         "PAYMENTS_DATABASE_URL", "postgresql+psycopg://localhost/payments"
     )
     monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker:9092")
+    monkeypatch.setenv("SERVICE_HOST", "0.0.0.0")
     app_factory = MagicMock()
-    server = MagicMock()
-
-    async def serve() -> None:
-        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
-
-    server.return_value.serve = AsyncMock(side_effect=serve)
+    serve = MagicMock()
     monkeypatch.setattr(service, "create_app", app_factory)
-    monkeypatch.setattr(service, "Server", server)
+    monkeypatch.setattr(service, "serve", serve)
     service.main()
     assert app_factory.call_args.args[0].database == "payments"
     assert app_factory.call_args.args[1] == "broker:9092"
-    assert server.call_args.args[0].app is app_factory.return_value
-    server.return_value.serve.assert_awaited_once()
+    serve.assert_called_once_with(
+        app_factory.return_value, "payment-service", "0.0.0.0", 8001
+    )

@@ -172,8 +172,9 @@ async def test_result_worker_uses_order_group_and_confirms_after_application(
             event.event_id, event.order_id, event.correlation_id, status
         )
 
-    async def worker(factory: object) -> None:
+    async def worker(factory: object, stopping: object) -> None:
         assert callable(factory)
+        assert stopping is None
         adapter = factory()
         adapter.assignment.on_partitions_assigned({PARTITION})
         await adapter.consume_one()

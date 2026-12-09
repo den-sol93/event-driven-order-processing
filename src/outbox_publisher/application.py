@@ -111,7 +111,7 @@ class OutboxPublisher:
             logger.warning("Outbox lease no longer owned", extra=context)
         return True
 
-    async def run(self) -> None:
-        while True:
+    async def run(self, stopping: asyncio.Event | None = None) -> None:
+        while stopping is None or not stopping.is_set():
             if not await self.publish_once():
                 await asyncio.sleep(self._policy.idle_seconds)

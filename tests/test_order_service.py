@@ -157,6 +157,22 @@ def test_database_loss_and_recovery(
         assert client.get("/ready").status_code == 200
 
 
+def test_shutdown_withdraws_readiness_and_rejects_new_orders(
+    database: tuple[MagicMock, AsyncMock, MagicMock],
+) -> None:
+    engine, execute, _ = database
+    app = http.create_app(DB_URL)
+    with TestClient(app) as client:
+        check = engine.connect.return_value.__aenter__.return_value.execute
+        check.side_effect = lambda _: app.state.lifecycle.stopping.set()
+        assert client.get("/ready").status_code == 503
+        assert client.get("/ready").status_code == 503
+        assert check.await_count == 2  # Startup and the probe interrupted by shutdown.
+        assert client.get("/health").json() == {"status": "ok"}
+        assert client.post("/orders", json=ORDER_REQUEST).status_code == 503
+        execute.assert_not_awaited()
+
+
 def test_startup_error_disposes_engine(
     database: tuple[MagicMock, AsyncMock, MagicMock],
 ) -> None:
@@ -170,20 +186,17 @@ def test_startup_error_disposes_engine(
 def test_console_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORDERS_DATABASE_URL", "postgresql+psycopg://localhost/orders")
     monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker:9092")
+    monkeypatch.delenv("SERVICE_HOST", raising=False)
     app_factory = MagicMock()
-    server = MagicMock()
-
-    async def serve() -> None:
-        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
-
-    server.return_value.serve = AsyncMock(side_effect=serve)
+    serve = MagicMock()
     monkeypatch.setattr(main, "create_app", app_factory)
-    monkeypatch.setattr(main, "Server", server)
+    monkeypatch.setattr(main, "serve", serve)
     main.main()
     assert app_factory.call_args.args[0].database == "orders"
     assert app_factory.call_args.args[1] == "broker:9092"
-    assert server.call_args.args[0].app is app_factory.return_value
-    server.return_value.serve.assert_awaited_once()
+    serve.assert_called_once_with(
+        app_factory.return_value, "order-service", "127.0.0.1", 8000
+    )
 
 
 def test_shutdown_stops_both_workers_before_disposing_database(
@@ -194,19 +207,15 @@ def test_shutdown_stops_both_workers_before_disposing_database(
     publishing, consuming = Event(), Event()
     stopped: set[str] = set()
 
-    async def publish(*_: object) -> None:
+    async def publish(_: object, __: object, ___: str, stopping: asyncio.Event) -> None:
         publishing.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped.add("publisher")
+        await stopping.wait()
+        stopped.add("publisher")
 
-    async def consume(*_: object) -> None:
+    async def consume(_: str, __: object, stopping: asyncio.Event) -> None:
         consuming.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped.add("consumer")
+        await stopping.wait()
+        stopped.add("consumer")
 
     def dispose() -> None:
         assert stopped == {"publisher", "consumer"}

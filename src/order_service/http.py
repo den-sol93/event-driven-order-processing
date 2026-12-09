@@ -18,6 +18,8 @@ from order_service.persistence import create_database, outbox
 from order_service.repository import postgres_transactions
 from order_service.result_repository import postgres_result_transactions
 from outbox_publisher.runtime import run_publisher
+from service_runtime.http import health
+from service_runtime.lifecycle import Lifecycle, Worker
 
 OrderId = Annotated[
     str,
@@ -41,6 +43,17 @@ def create_app(
     engine, sessions = create_database(database_url)
     service = OrderService(postgres_transactions(sessions))
     results = ApplyPaymentResult(postgres_result_transactions(sessions, ORDER_GROUP))
+    lifecycle = Lifecycle()
+    workers: list[Worker] = []
+    if kafka_bootstrap_servers:
+        workers = [
+            lambda: run_publisher(
+                sessions, outbox, kafka_bootstrap_servers, lifecycle.stopping
+            ),
+            lambda: run_result_consumer(
+                kafka_bootstrap_servers, results.apply, lifecycle.stopping
+            ),
+        ]
 
     async def check_database() -> None:
         async with asyncio.timeout(5), engine.connect() as connection:
@@ -49,32 +62,22 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
-            await check_database()
-            async with asyncio.TaskGroup() as tasks:
-                workers: list[asyncio.Task[None]] = []
-                if kafka_bootstrap_servers:
-                    workers.append(
-                        tasks.create_task(
-                            run_publisher(sessions, outbox, kafka_bootstrap_servers)
-                        )
-                    )
-                    workers.append(
-                        tasks.create_task(
-                            run_result_consumer(kafka_bootstrap_servers, results.apply)
-                        )
-                    )
-                try:
-                    yield
-                finally:
-                    for worker in workers:
-                        worker.cancel()
+            async with lifecycle.running(check_database, workers):
+                yield
         finally:
             await engine.dispose()
 
     app = FastAPI(title="Order Service", lifespan=lifespan)
+    app.state.lifecycle = lifecycle
+    app.add_api_route("/health", health, methods=["GET"])
 
     @app.get("/ready")
     async def readiness() -> dict[str, str]:
+        if not lifecycle.ready:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Order Service unavailable",
+            )
         try:
             await check_database()
         except (SQLAlchemyError, TimeoutError) as error:
@@ -82,10 +85,20 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Orders database unavailable",
             ) from error
+        if not lifecycle.ready:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Order Service unavailable",
+            )
         return {"status": "ready"}
 
     @app.post("/orders", status_code=status.HTTP_201_CREATED)
     async def create_order(request: CreateOrderRequest) -> Order:
+        if lifecycle.stopping.is_set():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Order Service unavailable",
+            )
         return await service.create_order(request.amount_minor, request.currency)
 
     @app.get("/orders/{order_id}")
