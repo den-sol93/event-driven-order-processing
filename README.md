@@ -11,7 +11,7 @@
 3. Payment Service обрабатывает событие, записывает результат симуляции и создаёт `payment.completed` или `payment.failed` в своей PostgreSQL.
 4. Order Service получает результат и обновляет заказ. Оба потребителя подтверждают смещение после локального коммита, а повторные события распознают по `event_id`.
 
-[Архитектура и сценарии отказов](ARCHITECTURE.md) · [Решения (ADR)](docs/adr/) · [Контракты событий v1](docs/event-contracts-v1.md) · [Текущее состояние](PROGRESS.md)
+[Архитектура](ARCHITECTURE.md) · [Матрица отказов и восстановление](docs/recovery.md) · [Решения (ADR)](docs/adr/) · [Контракты событий v1](docs/event-contracts-v1.md) · [Текущее состояние](PROGRESS.md)
 
 ## Запуск стенда
 

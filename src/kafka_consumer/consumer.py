@@ -137,7 +137,9 @@ class EventConsumer:
             return
         except SQLAlchemyError:
             logger.warning(
-                "Event transaction failed", extra=self._context(record, event)
+                "Event transaction failed",
+                extra=self._context(record, event),
+                exc_info=True,
             )
             raise
         try:
@@ -148,6 +150,7 @@ class EventConsumer:
             logger.warning(
                 "Event committed without a confirmed Kafka offset",
                 extra=self._context(record, event),
+                exc_info=True,
             )
             raise
 

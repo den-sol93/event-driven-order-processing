@@ -222,7 +222,7 @@ Order Service и Payment Service используют общий Kafka-адап�
 
 **Следующий шаг.** MVP-080 в ветке `feature/mvp-080-compose-runtime`.
 
-## MVP-080 · 2026-12-09 · реализовано
+## MVP-080 · 2026-12-09 · завершено
 
 **Результат.** `docker compose up --build -d --wait` собирает образ, применяет миграции, создаёт топики и ждёт готовности двух сервисов. Для запуска Order Service достаточно Orders DB и её миграции. Сервисы используют общий lifecycle с `TaskGroup`, эндпоинты `/health` и `/ready`, JSON-логи и ограниченное завершение работы по SIGTERM.
 
@@ -235,6 +235,23 @@ Order Service и Payment Service используют общий Kafka-адап�
 - Прошёл набор из 61 интеграционного теста с реальными PostgreSQL и Kafka. Холодный сценарий проверяет readiness, HTTP 201, заказ и неопубликованную запись outbox отдельным подключением и переход того же заказа в терминальный статус после старта Kafka. Сценарий SIGTERM удерживает активные записи Order Service и Payment Service блокировками PostgreSQL, наблюдает сигнал по JSON-логам и проверяет завершение операций и восстановление после перезапуска.
 - Ручной прогон с остановленной Kafka и отсутствующим `kafka-init` вернул `200` для readiness и `201` для заказа `1702849d-9155-4abc-9d46-0155c0b2f0ae`. Отдельное соединение `psql` увидело `pending_payment` и пустой `published_at`. После старта Kafka и Payment Service тот же SQL-запрос вернул `paid` и заполненный `published_at`. Оба сервиса записали завершение lifespan при остановке.
 
-**Коммит.** Ветка `feature/mvp-080-compose-runtime`, `feat: run order and payment services with compose`.
+**Коммит.** `d570780` (`feat: run order and payment services with compose`). [GitHub Actions](https://github.com/den-sol93/event-driven-order-processing/actions/runs/48264591623) прошёл на Windows и Ubuntu для этого HEAD. [PR №10](https://github.com/den-sol93/event-driven-order-processing/pull/10) объединён merge-коммитом `4182b49`, локальная `main` синхронизирована.
 
-**Следующий шаг.** Ревью MVP-080. Следующий этап дорожной карты — MVP-090.
+**Следующий шаг.** MVP-090 в ветке `feature/mvp-090-failure-recovery`.
+
+## MVP-090 · 2026-12-09 · реализовано
+
+**Результат.** Матрица FAIL-01–FAIL-06 воспроизводится в тестах на реальных PostgreSQL и Kafka. [Руководство по восстановлению](docs/recovery.md) содержит команды, наблюдения по данным и смещениям, диагностику заблокированной партиции и проверку восстановления. JSON-логи сохраняют тип исключения и кадры стека, а ошибки транзакции и подтверждения смещений сохраняют контекст события.
+
+**Файлы.** `docs/recovery.md`, README.md, ARCHITECTURE.md, `src/service_runtime/http.py`, `src/kafka_consumer/consumer.py`, модульный тест форматтера и интеграционные сценарии Compose, payment worker и применения результата к заказу.
+
+**Проверки.**
+
+- Qwen через Aider в формате `diff` подготовила изменение JSON-форматтера. При ревью уточнены типы, формат кадров без исходного текста и LF. Руководство подготовлено после сверки тестов.
+- Прошли `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy, 133 базовых и 65 интеграционных тестов. Покрыты 851 из 851 строки и 122 из 122 ветвлений. `docker compose config --quiet` и `git diff --check` прошли.
+- Интеграции проверяют холодный и горячий отказ Kafka, принудительное завершение publisher после ACK и принудительное завершение Payment worker по обе стороны коммита. Существующие проверки дубликата, трёх атомарных откатов и остановки по SIGTERM переиспользованы. Сценарий SIGTERM дополнительно проверяет освобождение соединений PostgreSQL и восстановление pending outbox.
+- Для заблокированной партиции подтверждены координаты из лога, повторная блокировка без ремонта и обработка исходной и следующей записи после восстановления отсутствующего заказа.
+
+**Коммит.** Ветка `feature/mvp-090-failure-recovery`, `test: verify failure matrix and document recovery`.
+
+**Следующий шаг.** Ревью MVP-090. Следующий этап дорожной карты — MVP-100.

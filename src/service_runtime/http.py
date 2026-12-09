@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import traceback
 from datetime import UTC, datetime
 from types import FrameType
 from typing import cast
@@ -22,32 +23,41 @@ class JsonLogFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         fields = vars(record)
-        return json.dumps(
+        result: dict[str, object] = {
+            "time": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "level": record.levelname,
+            "service": self._service,
+            "action": record.getMessage(),
+            "order_id": fields.get("order_id"),
+            "event_id": fields.get("event_id"),
+            "correlation_id": fields.get("correlation_id"),
+        }
+        exc_type, _, tb = record.exc_info or (None, None, None)
+        if exc_type is not None:
+            result["exception"] = {
+                "type": exc_type.__name__,
+                "traceback": [
+                    f"{frame.f_code.co_filename}:{lineno} in {frame.f_code.co_name}"
+                    for frame, lineno in traceback.walk_tb(tb)
+                ],
+            }
+        result.update(
             {
-                "time": datetime.fromtimestamp(record.created, UTC).isoformat(),
-                "level": record.levelname,
-                "service": self._service,
-                "action": record.getMessage(),
-                "order_id": fields.get("order_id"),
-                "event_id": fields.get("event_id"),
-                "correlation_id": fields.get("correlation_id"),
-                **{
-                    name: fields[name]
-                    for name in (
-                        "reason",
-                        "topic",
-                        "partition",
-                        "offset",
-                        "current_status",
-                        "received_status",
-                        "result_event_id",
-                        "delay_seconds",
-                    )
-                    if name in fields
-                },
-            },
-            ensure_ascii=False,
+                name: fields[name]
+                for name in (
+                    "reason",
+                    "topic",
+                    "partition",
+                    "offset",
+                    "current_status",
+                    "received_status",
+                    "result_event_id",
+                    "delay_seconds",
+                )
+                if name in fields
+            }
         )
+        return json.dumps(result, ensure_ascii=False)
 
 
 def configure_logging(service: str) -> None:
