@@ -186,28 +186,38 @@ def test_console_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
     server.return_value.serve.assert_awaited_once()
 
 
-def test_shutdown_stops_publisher_before_disposing_database(
+def test_shutdown_stops_both_workers_before_disposing_database(
     database: tuple[MagicMock, AsyncMock, MagicMock],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, _, _ = database
-    started, stopped = Event(), Event()
+    publishing, consuming = Event(), Event()
+    stopped: set[str] = set()
 
     async def publish(*_: object) -> None:
-        started.set()
+        publishing.set()
         try:
             await asyncio.Event().wait()
         finally:
-            stopped.set()
+            stopped.add("publisher")
+
+    async def consume(*_: object) -> None:
+        consuming.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.add("consumer")
 
     def dispose() -> None:
-        assert stopped.is_set()
+        assert stopped == {"publisher", "consumer"}
 
     engine.dispose.side_effect = dispose
     worker = AsyncMock(side_effect=publish)
     monkeypatch.setattr(http, "run_publisher", worker)
+    monkeypatch.setattr(http, "run_result_consumer", consume)
     with TestClient(http.create_app(DB_URL, "broker:9092")) as client:
-        assert started.wait(timeout=5)
+        assert publishing.wait(timeout=5)
+        assert consuming.wait(timeout=5)
         assert client.get("/ready").status_code == 200
     worker.assert_awaited_once()
     engine.dispose.assert_awaited_once()

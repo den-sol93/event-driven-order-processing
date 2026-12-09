@@ -10,9 +10,10 @@ from sqlalchemy import URL, make_url, select
 from sqlalchemy.exc import SQLAlchemyError
 from uvicorn import Config, Server
 
+from kafka_consumer.consumer import ConsumerReadiness
 from outbox_publisher.runtime import run_publisher
 from payment_service.application import PaymentService
-from payment_service.consumer import PAYMENT_GROUP, ConsumerReadiness, run_consumer
+from payment_service.consumer import PAYMENT_GROUP, run_consumer
 from payment_service.persistence import create_database, outbox
 from payment_service.repository import postgres_transactions
 

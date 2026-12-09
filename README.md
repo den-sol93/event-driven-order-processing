@@ -2,7 +2,7 @@
 
 Выпускной проект курса Python Developer Professional OTUS. Система принимает заказы, асинхронно имитирует оплату и возвращает итоговый статус. Проект исследует, как транзакции PostgreSQL, Transactional Outbox и Idempotent Consumer позволяют пережить недоступность Kafka и повторную доставку событий.
 
-На текущем этапе готовы стенд PostgreSQL и Kafka, [контракты событий v1](docs/event-contracts-v1.md), схемы обеих БД, HTTP API заказов, публикация из outbox и обработка платежей. Дальнейшие этапы описаны в [дорожной карте](ROADMAP.md).
+На текущем этапе готовы стенд PostgreSQL и Kafka, [контракты событий v1](docs/event-contracts-v1.md), схемы обеих БД, HTTP API заказов, публикация из outbox, обработка платежей и применение их результатов к заказам. Дальнейшие этапы описаны в [дорожной карте](ROADMAP.md).
 
 ## Как устроен MVP
 
@@ -64,7 +64,7 @@ uv run --no-sync order-service
 
 Сервис слушает `127.0.0.1:8000`. `GET /ready` проверяет доступность Orders DB. `POST /orders` принимает, например, `{"amount_minor":1250,"currency":"RUB"}`. Сумма задаётся целым числом от 1 до 2⁶³−1 в минимальных денежных единицах, допустимые валюты — `RUB`, `USD` и `EUR`. Ответ `201` содержит `order_id`, `correlation_id`, сумму, валюту, статус `pending_payment` и время создания. `GET /orders/{order_id}` возвращает эти поля по UUID или отвечает `404`. Ошибки валидации возвращают `422`.
 
-Для старта и записи заказов достаточно PostgreSQL. Чтобы включить фоновую публикацию, задай `KAFKA_BOOTSTRAP_SERVERS`. Для локального Compose значение по умолчанию для адреса брокера — `127.0.0.1:19092`. Подними Kafka и запусти `docker compose run --rm kafka-init` для создания топиков. При недоступной Kafka готовность Order Service зависит от Orders DB, а publisher планирует повторы.
+Для старта и записи заказов достаточно PostgreSQL. Чтобы включить публикацию outbox и получение результатов платежей, задай `KAFKA_BOOTSTRAP_SERVERS`. Для локального Compose значение по умолчанию для адреса брокера — `127.0.0.1:19092`. Подними Kafka и запусти `docker compose run --rm kafka-init` для создания топиков. При недоступной Kafka готовность Order Service зависит от Orders DB, а publisher планирует повторы.
 
 Для запуска publisher Payment Service задай `PAYMENTS_DATABASE_URL` и `KAFKA_BOOTSTRAP_SERVERS`, примени миграции Payments DB и выполни `uv run --no-sync payment-outbox-publisher`.
 
@@ -79,7 +79,7 @@ uv run --no-sync alembic -c migrations/payment/alembic.ini upgrade head
 uv run --no-sync payment-service
 ```
 
-Процесс запускает consumer группы `payment-service.v1` и publisher ответных событий. `GET /ready` на `127.0.0.1:8001` проверяет Payments DB и готовность consumer. Симулятор выдаёт успех для чётного числового значения `order_id` и отказ `simulated_decline` для нечётного. Применение ответа к статусу заказа предусмотрено в MVP-070.
+Процесс запускает consumer группы `payment-service.v1` и publisher ответных событий. `GET /ready` на `127.0.0.1:8001` проверяет Payments DB и готовность consumer. Симулятор выдаёт успех для чётного числового значения `order_id` и отказ `simulated_decline` для нечётного. При запущенных обоих сервисах `GET /orders/{order_id}` покажет итоговый статус `paid` или `payment_failed` после обработки ответа.
 
 ### Локальные настройки Aider и сервисов
 
