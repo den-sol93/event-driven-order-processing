@@ -63,7 +63,7 @@ uv run --no-sync --offline --no-python-downloads python -m pytest -q integration
 uv run --no-sync --offline --no-python-downloads python -m pytest -q integration_tests/test_compose_services.py::test_compose_one_command_and_sigterm_drains_active_work
 ```
 
-Тест блокировками PostgreSQL удерживает запись платежа и второй HTTP POST, находит ожидающие INSERT в `pg_locks` и подаёт SIGTERM через `docker compose stop order-service payment-service`. После записи `Shutting down` от обоих сервисов снимает блокировки. HTTP возвращает `201`, начатый платёж и его outbox сохранены. Оба процесса записывают `Application shutdown complete.` и завершаются до 20 секунд. Соединения, на которых ждали INSERT, исчезают из `pg_stat_activity`. Второй заказ остаётся с pending outbox. После перезапуска оба заказа достигают терминального статуса.
+Тест блокировками PostgreSQL удерживает запись платежа и второй HTTP POST, находит ожидающие INSERT в `pg_locks` и подаёт SIGTERM через `docker compose stop order-service payment-service`. После записи `Shutting down` от обоих сервисов снимает блокировки. Тестовый триггер назначает публикацию второй записи outbox на будущее. HTTP возвращает `201`, начатый платёж и его outbox сохранены. Оба процесса записывают `Application shutdown complete.` и завершаются до 20 секунд. Соединения, на которых ждали INSERT, исчезают из `pg_stat_activity`. У второго заказа остаётся неопубликованный outbox. Тест снимает триггер, делает запись доступной для захвата и перезапускает сервисы. После этого `published_at` заполняется и оба заказа достигают терминального статуса.
 
 ## Заблокированная партиция
 

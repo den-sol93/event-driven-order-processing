@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 from conftest import ROOT, run_compose
 from httpx2 import Client
-from sqlalchemy import URL, Engine, create_engine, select, text
+from sqlalchemy import URL, Engine, create_engine, func, select, text, update
 from sqlalchemy.pool import NullPool
 from testcontainers.compose import DockerCompose
 
@@ -110,6 +110,16 @@ def terminal(http: Client, order_id: UUID) -> bool:
     return response.json()["status"] in {"paid", "payment_failed"}
 
 
+def is_published(engine: Engine, event_id: UUID) -> bool:
+    with engine.connect() as conn:
+        return (
+            conn.scalar(
+                select(outbox.c.published_at).where(outbox.c.event_id == event_id)
+            )
+            is not None
+        )
+
+
 def logs(stack: DockerCompose, service: str) -> list[dict[str, object]]:
     result = run_compose(stack, "logs", "--no-color", "--no-log-prefix", service)
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
@@ -167,15 +177,10 @@ def test_order_accepts_request_and_recovers_after_broker_outage(
                 lambda: terminal(http, order_id),
                 "original order did not reach a terminal status",
             )
-            with database.connect() as conn:
-                assert (
-                    conn.scalar(
-                        select(outbox.c.published_at).where(
-                            outbox.c.event_id == event.event_id
-                        )
-                    )
-                    is not None
-                )
+            wait_until(
+                lambda: is_published(database, event.event_id),
+                "outbox was not finalized",
+            )
     finally:
         database.dispose()
 
@@ -252,7 +257,22 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                     )
                     payment_pid = blocked_insert_pid(payments_db, "payments")
                     assert payment_pid is not None
-                    order_lock.exec_driver_sql("LOCK TABLE outbox IN SHARE MODE")
+                    order_lock.exec_driver_sql(
+                        "LOCK TABLE outbox IN SHARE ROW EXCLUSIVE MODE"
+                    )
+                    order_lock.exec_driver_sql(
+                        """
+                        CREATE FUNCTION defer_outbox() RETURNS trigger LANGUAGE plpgsql
+                        AS $$ BEGIN
+                            NEW.next_attempt_at := 'infinity';
+                            RETURN NEW;
+                        END; $$
+                        """
+                    )
+                    order_lock.exec_driver_sql(
+                        "CREATE TRIGGER defer_outbox BEFORE INSERT ON outbox "
+                        "FOR EACH ROW EXECUTE FUNCTION defer_outbox()"
+                    )
                     request = workers.submit(http.post, "/orders", json=ORDER_BODY)
                     wait_until(
                         lambda: blocked_insert_pid(orders_db, "outbox") is not None,
@@ -340,6 +360,13 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                 )
                 assert entry["correlation_id"] == seed.json()["correlation_id"]
                 assert entry["event_id"] and entry["time"] and entry["level"] == "INFO"
+            with orders_db.begin() as writer:
+                writer.exec_driver_sql("DROP TRIGGER defer_outbox ON outbox")
+                writer.execute(
+                    update(outbox)
+                    .where(outbox.c.event_id == pending.event_id)
+                    .values(next_attempt_at=func.now())
+                )
             up(stack, "order-service", "payment-service")
             with client(stack, "order-service", 8000) as restarted:
                 wait_until(
@@ -348,6 +375,10 @@ def test_compose_one_command_and_sigterm_drains_active_work(
                     ),
                     "in-flight orders did not recover",
                 )
+            wait_until(
+                lambda: is_published(orders_db, pending.event_id),
+                "recovered outbox was not finalized",
+            )
     finally:
         orders_db.dispose()
         payments_db.dispose()

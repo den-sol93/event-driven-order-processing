@@ -251,7 +251,8 @@ Order Service и Payment Service используют общий Kafka-адап�
 - Прошли `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy, 133 базовых и 65 интеграционных тестов. Покрыты 851 из 851 строки и 122 из 122 ветвлений. `docker compose config --quiet` и `git diff --check` прошли.
 - Интеграции проверяют холодный и горячий отказ Kafka, принудительное завершение publisher после ACK и принудительное завершение Payment worker по обе стороны коммита. Существующие проверки дубликата, трёх атомарных откатов и остановки по SIGTERM переиспользованы. Сценарий SIGTERM дополнительно проверяет освобождение соединений PostgreSQL и восстановление pending outbox.
 - Для заблокированной партиции подтверждены координаты из лога, повторная блокировка без ремонта и обработка исходной и следующей записи после восстановления отсутствующего заказа.
+- Первый Ubuntu CI выявил гонку в тесте SIGTERM: уже начатый захват outbox мог опубликовать второй заказ до выхода. Тестовое расписание outbox теперь удерживает вторую запись до перезапуска, после которого проверяются `published_at` и терминальные статусы.
 
-**Коммит.** Ветка `feature/mvp-090-failure-recovery`, `test: verify failure matrix and document recovery`.
+**Коммиты.** Ветка `feature/mvp-090-failure-recovery`, `test: verify failure matrix and document recovery` и `test: gate pending outbox across SIGTERM`.
 
 **Следующий шаг.** Ревью MVP-090. Следующий этап дорожной карты — MVP-100.
