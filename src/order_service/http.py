@@ -12,8 +12,11 @@ from sqlalchemy import URL, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from order_service.application import Currency, Order, OrderService
+from order_service.consumer import ORDER_GROUP, run_result_consumer
+from order_service.payment_results import ApplyPaymentResult
 from order_service.persistence import create_database, outbox
 from order_service.repository import postgres_transactions
+from order_service.result_repository import postgres_result_transactions
 from outbox_publisher.runtime import run_publisher
 
 OrderId = Annotated[
@@ -37,6 +40,7 @@ def create_app(
 ) -> FastAPI:
     engine, sessions = create_database(database_url)
     service = OrderService(postgres_transactions(sessions))
+    results = ApplyPaymentResult(postgres_result_transactions(sessions, ORDER_GROUP))
 
     async def check_database() -> None:
         async with asyncio.timeout(5), engine.connect() as connection:
@@ -47,16 +51,23 @@ def create_app(
         try:
             await check_database()
             async with asyncio.TaskGroup() as tasks:
-                publisher = None
+                workers: list[asyncio.Task[None]] = []
                 if kafka_bootstrap_servers:
-                    publisher = tasks.create_task(
-                        run_publisher(sessions, outbox, kafka_bootstrap_servers)
+                    workers.append(
+                        tasks.create_task(
+                            run_publisher(sessions, outbox, kafka_bootstrap_servers)
+                        )
+                    )
+                    workers.append(
+                        tasks.create_task(
+                            run_result_consumer(kafka_bootstrap_servers, results.apply)
+                        )
                     )
                 try:
                     yield
                 finally:
-                    if publisher is not None:
-                        publisher.cancel()
+                    for worker in workers:
+                        worker.cancel()
         finally:
             await engine.dispose()
 

@@ -27,14 +27,15 @@ from event_contracts.schemas import (
     PaymentCompletedPayload,
     PaymentFailed,
 )
-from payment_service import consumer, service
-from payment_service.application import OrderRequest, PaymentService
-from payment_service.consumer import (
+from kafka_consumer import consumer as kafka
+from kafka_consumer.consumer import (
     ConsumerReadiness,
     ConsumerShutdownError,
     OwnershipLost,
-    PaymentConsumer,
 )
+from payment_service import consumer, service
+from payment_service.application import OrderRequest, PaymentService
+from payment_service.consumer import PaymentConsumer
 from payment_service.repository import postgres_transactions
 
 PARTITION = TopicPartition(ORDERS_TOPIC, 2)
@@ -359,7 +360,7 @@ async def test_stop_deadline_fails_closed_even_if_driver_stays_active(
     client.stop.side_effect = stop
     factory = MagicMock(return_value=client)
     monkeypatch.setattr(consumer, "create_consumer", factory)
-    monkeypatch.setattr(consumer, "CONSUMER_STOP_TIMEOUT", 0.1)
+    monkeypatch.setattr(kafka, "CONSUMER_STOP_TIMEOUT", 0.1)
     readiness = ConsumerReadiness(ready=True)
     try:
         async with asyncio.timeout(2):
@@ -422,7 +423,7 @@ def test_consumer_uses_agreed_group_and_manual_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     constructor = MagicMock()
-    monkeypatch.setattr(consumer, "AIOKafkaConsumer", constructor)
+    monkeypatch.setattr(kafka, "AIOKafkaConsumer", constructor)
     assert consumer.create_consumer("broker:9092") is constructor.return_value
     constructor.assert_called_once_with(
         bootstrap_servers="broker:9092",

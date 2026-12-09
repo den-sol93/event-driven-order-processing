@@ -31,15 +31,14 @@ from event_contracts.schemas import (
     PaymentCompleted,
     PaymentFailed,
 )
+from kafka_consumer import consumer as consumer_module
+from kafka_consumer.consumer import ConsumerReadiness, OwnershipLost
 from outbox_publisher.application import OutboxPublisher, PublishPolicy
 from outbox_publisher.kafka import KafkaSender
 from outbox_publisher.postgres import PostgresOutbox
-from payment_service import consumer as consumer_module
 from payment_service.application import OrderRequest, PaymentService, PaymentTransaction
 from payment_service.consumer import (
     PAYMENT_GROUP,
-    ConsumerReadiness,
-    OwnershipLost,
     PaymentConsumer,
     ProcessOrder,
     create_consumer,
