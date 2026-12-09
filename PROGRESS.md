@@ -257,7 +257,7 @@ Order Service и Payment Service используют общий Kafka-адап�
 
 **Следующий шаг.** MVP-100 в ветке `feature/mvp-100-release-verification`.
 
-## MVP-100 · 2026-12-09 · предрелизная проверка
+## MVP-100 · 2026-12-09 · завершено
 
 **База проверки.** Отдельный `git clone --branch main` с GitHub, `git switch --detach 0e006d6`, пустой вывод `git status --porcelain` до и после проверки. Локальный прогон выполнен на Windows, CPython 3.15.2 и Docker Engine в режиме Linux-контейнеров.
 
@@ -300,8 +300,27 @@ uv run --no-sync --offline --no-python-downloads python -m pytest -q -rA integra
 
 **Аудит материалов.** Gitleaks 8.30.1 выполнен локально в контейнере с отключённой сетью и доступом к клону только для чтения. Команда внутри контейнера `gitleaks git --log-opts="--all --full-history -m" --redact=100 --no-banner /repo` проверила 28 доступных коммитов и не обнаружила секретов. `git rev-list --all` и `git grep -I -l -E` по деревьям коммитов не дали совпадений по машинным путям Windows, Linux и WSL. `git ls-files` и `git ls-files -ci --exclude-standard` подтвердили отсутствие локальных файлов секретов и профилей. Учётные данные в `.env.example` демонстрационные.
 
+**Сверка второго аудита.** Первый набор из 28 коммитов относится к клону `0e006d6`. Второй набор из 29 коммитов включает документационный HEAD PR №12 `2554a78`. Оба сохранённых клона повторно проверены теми же командами без обновления ссылок. Gitleaks вернул `no leaks found` в обоих прогонах, поиск машинных путей дал ноль совпадений. Разница соответствует одному дополнительному коммиту.
+
 **Изменения.** Qwen через Aider в формате `diff` подготовила шаг получения чистого checkout для README. После ревью уточнены формулировки и проверены команды. Состав CI и порог покрытия подтверждены фактическими прогонами. Версии зависимостей сохранены.
 
-**Коммит.** Ветка `feature/mvp-100-release-verification`.
+**Коммит.** `2554a78`. [GitHub Actions PR №12](https://github.com/den-sol93/event-driven-order-processing/actions/runs/48368564976) прошёл для этого HEAD на Windows и Ubuntu. [PR №12](https://github.com/den-sol93/event-driven-order-processing/pull/12) объединён merge-коммитом `fba7f18`. Локальная `main` синхронизирована, [CI merge-коммита](https://github.com/den-sol93/event-driven-order-processing/actions/runs/48375164480) прошёл на обеих системах.
 
-**Следующий шаг.** Ревью MVP-100. Материалы защиты и публикация репозитория относятся к MVP-110.
+**Следующий шаг.** MVP-110 в ветке `feature/mvp-110-defense-materials`.
+
+## MVP-110 · 2026-12-09 · материалы защиты подготовлены
+
+**Результат.** [Конспект защиты](docs/defense.md) описывает путь заказа, транзакционные границы и условия at least once. [Демо](docs/demo.md) показывает обычный заказ и горячий отказ Kafka, включает снимок Orders DB, проверку исходной записи Kafka и позицию группы `payment-service.v1`.
+
+**Файлы.** `docs/defense.md`, `docs/demo.md`, `scripts/defense-demo.ps1`, README.md и PROGRESS.md. Qwen через Aider в формате `diff` подготовила конспект. На ревью уточнены окна отказа до и после ACK и коммита, а также доказательства демо.
+
+**Проверки.**
+
+- `pwsh -NoProfile -File scripts/defense-demo.ps1` выполнена на Windows с реальными PostgreSQL и Kafka в Docker. Обычный заказ прошёл от `201 pending_payment` до `200 payment_failed`. Для заказа `e802d19e-43a8-4382-b27e-13c376066fe2` при остановленной Kafka readiness вернула `200`, POST вернул `201`, отдельное соединение увидело заказ и outbox с пустым `published_at`. После запуска Kafka тот же заказ стал `paid`, `published_at` заполнился. Исходный `event_id` прочитан в партиции 1 на offset 1. Позиция группы перешла с 1 на 2.
+- Зафиксированы условия и клиентские замеры одного прогона. Обычный POST до первого терминального GET занял 618 мс. Команда запуска Kafka до первого терминального GET заняла 11,898 с, включая проверку готовности Docker.
+- Прошли проверка синтаксиса PowerShell, `uv sync --locked`, `uv lock --check`, Ruff check, Ruff format, строгий mypy, 133 базовых теста со 100% покрытия строк и ветвлений, `docker compose config --quiet` и `git diff --check`.
+- Повторно подтверждены оба аудита MVP-100 на 28 и 29 коммитах. Сверка и команды записаны в разделе MVP-100.
+
+**Коммит.** Ветка `feature/mvp-110-defense-materials`.
+
+**Следующий шаг.** Ревью материалов. Слияние PR и изменение видимости репозитория требуют отдельных решений владельца.
