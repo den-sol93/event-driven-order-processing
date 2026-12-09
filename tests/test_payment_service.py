@@ -29,7 +29,12 @@ from event_contracts.schemas import (
 )
 from payment_service import consumer, service
 from payment_service.application import OrderRequest, PaymentService
-from payment_service.consumer import ConsumerReadiness, OwnershipLost, PaymentConsumer
+from payment_service.consumer import (
+    ConsumerReadiness,
+    ConsumerShutdownError,
+    OwnershipLost,
+    PaymentConsumer,
+)
 from payment_service.repository import postgres_transactions
 
 PARTITION = TopicPartition(ORDERS_TOPIC, 2)
@@ -306,6 +311,113 @@ async def test_rejoin_discards_unconfirmed_local_position(
     assert not readiness.ready
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [KafkaConnectionError, TimeoutError, asyncio.CancelledError]
+)
+async def test_stop_failure_cannot_create_replacement_consumer(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]
+) -> None:
+    client.getone.side_effect = KafkaConnectionError
+    client.stop.side_effect = failure
+    factory = MagicMock(return_value=client)
+    monkeypatch.setattr(consumer, "create_consumer", factory)
+    readiness = ConsumerReadiness(ready=True)
+
+    with pytest.raises(ConsumerShutdownError) as error:
+        await consumer.run_consumer("broker:9092", AsyncMock(), readiness)
+
+    assert isinstance(error.value.__cause__, failure)
+    factory.assert_called_once_with("broker:9092")
+    client.stop.assert_awaited_once()
+    client.commit.assert_not_awaited()
+    assert not readiness.ready
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resists_cancel", [False, True])
+async def test_stop_deadline_fails_closed_even_if_driver_stays_active(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch, resists_cancel: bool
+) -> None:
+    cancelled, release = asyncio.Event(), asyncio.Event()
+    stop_tasks: list[asyncio.Task[object]] = []
+
+    async def stop() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        stop_tasks.append(task)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            if resists_cancel:
+                await release.wait()
+                raise KafkaConnectionError("late shutdown error")
+            raise
+
+    client.getone.side_effect = KafkaConnectionError
+    client.stop.side_effect = stop
+    factory = MagicMock(return_value=client)
+    monkeypatch.setattr(consumer, "create_consumer", factory)
+    monkeypatch.setattr(consumer, "CONSUMER_STOP_TIMEOUT", 0.1)
+    readiness = ConsumerReadiness(ready=True)
+    try:
+        async with asyncio.timeout(2):
+            with pytest.raises(ConsumerShutdownError, match="timed out"):
+                await consumer.run_consumer("broker:9092", AsyncMock(), readiness)
+            await cancelled.wait()
+            assert stop_tasks[0].done() is not resists_cancel
+            factory.assert_called_once_with("broker:9092")
+            client.stop.assert_awaited_once()
+            client.commit.assert_not_awaited()
+            assert not readiness.ready
+    finally:
+        release.set()
+        await asyncio.gather(*stop_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_failed", [False, True])
+async def test_external_cancel_during_stop_is_deferred_and_propagated(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch, stop_failed: bool
+) -> None:
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stop() -> None:
+        listener = client.subscribe.call_args.kwargs["listener"]
+        listener.on_partitions_assigned({PARTITION})
+        entered.set()
+        await release.wait()
+        finished.set()
+        if stop_failed:
+            raise KafkaConnectionError("stop failed during cancellation")
+
+    client.getone.side_effect = KafkaConnectionError
+    client.stop.side_effect = stop
+    factory = MagicMock(return_value=client)
+    monkeypatch.setattr(consumer, "create_consumer", factory)
+    readiness = ConsumerReadiness(ready=True)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(
+            consumer.run_consumer("broker:9092", AsyncMock(), readiness)
+        )
+        await entered.wait()
+        assert not readiness.ready
+        task.cancel("external cancellation")
+        # Give the owner a turn to observe cancellation while stop is still blocked.
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="external cancellation"):
+            await task
+    assert finished.is_set()
+    client.stop.assert_awaited_once()
+    factory.assert_called_once_with("broker:9092")
+    client.commit.assert_not_awaited()
+    assert not readiness.ready
+
+
 def test_consumer_uses_agreed_group_and_manual_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -362,6 +474,41 @@ def test_payment_app_readiness_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> 
             None, None, OSError("database unavailable")
         )
         assert http.get("/ready").status_code == 503
+    engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_payment_lifespan_receives_consumer_shutdown_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = MagicMock(spec=AsyncEngine)
+    engine.connect.return_value.__aenter__.return_value = MagicMock(
+        spec=AsyncConnection
+    )
+    publisher_started, publisher_stopped = asyncio.Event(), asyncio.Event()
+    failure = ConsumerShutdownError("Kafka consumer stop timed out")
+
+    async def consume(*_: object) -> None:
+        await publisher_started.wait()
+        raise failure
+
+    async def publish(*_: object) -> None:
+        publisher_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            publisher_stopped.set()
+
+    monkeypatch.setattr(service, "create_database", lambda _: (engine, MagicMock()))
+    monkeypatch.setattr(service, "run_consumer", consume)
+    monkeypatch.setattr(service, "run_publisher", publish)
+    app = service.create_app(URL.create("postgresql+psycopg"), "broker:9092")
+    async with asyncio.timeout(2):
+        with pytest.raises(ExceptionGroup) as error:
+            async with app.router.lifespan_context(app):
+                await asyncio.Event().wait()
+    assert error.value.exceptions == (failure,)
+    assert publisher_stopped.is_set()
     engine.dispose.assert_awaited_once()
 
 
