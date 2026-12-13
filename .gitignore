@@ -18,6 +18,7 @@ aider*.yml
 aider*.yaml
 aider*.history
 aider-chat.history.md
+.secrets/
 
 # Локальная документация проекта
 /docs/adr/

@@ -25,10 +25,11 @@ git status --short
 
 Пустой вывод `git status --short` - подтверждает чистый checkout.
 
-Запустить Docker Engine в режиме Linux-контейнеров. Команда Compose из корня репозитория собирает образ, применяет
-миграции, создает топики и ждет готовности обоих сервисов.
+Запустите Docker Engine в режиме Linux-контейнеров. При первом запуске из корня репозитория создайте два файла паролей.
+Затем Compose соберёт образ, применит миграции, создаст топики и дождётся готовности обоих сервисов.
 
 ```text
+uv run scripts/init_secrets.py
 docker compose up --build -d --wait
 ```
 
@@ -73,10 +74,11 @@ uv run scripts/demo.py
 uv run scripts/demo.py --interactive
 ```
 
-Демо требует Docker Compose 2.24.4 или новее. Каждый прогон использует свой Compose-проект, сеть и тома. PostgreSQL,
+Демо требует Docker Compose 2.24.4 или новее. Каждый прогон использует свой Compose-проект, сеть, тома и временные файлы
+паролей. PostgreSQL,
 Kafka и Payment Service доступны внутри сети демо. Docker назначает свободный loopback-порт для Order Service,
 поэтому основной стенд может работать одновременно с демо. Скрипт удаляет контейнеры, сеть, тома и образы своего проекта
-после завершения, при исключении и при прерывании через Ctrl+C.
+вместе с временными файлами паролей после завершения, при исключении и при прерывании через Ctrl+C.
 
 Автоматический режим выводит три строки JSON. Интерактивный режим включает `LOG_LEVEL=DEBUG`, показывает реальные
 HTTP-ответы, строки PostgreSQL, позиции Kafka и журналы обоих сервисов для выбранного заказа. Между этапами нажимайте
@@ -92,15 +94,24 @@ Enter. Клавиша `s` с последующим Enter открывает Swa
 
 ### Холодный старт без Kafka
 
-Юзать новое имя Compose-проекта. Если обычный стенд занимает порты - освободить их командой `docker compose down`.
+Этот ручной сценарий использует отдельный Compose-проект и отдельную пару паролей. В примере заданы
+альтернативные порты хоста. Выполните команды в отдельной сессии PowerShell.
 
-```text
+```powershell
+uv run scripts/init_secrets.py --directory .secrets/mvp080-cold
+$env:ORDERS_DB_SECRET_FILE = '.secrets/mvp080-cold/orders-db-password'
+$env:PAYMENTS_DB_SECRET_FILE = '.secrets/mvp080-cold/payments-db-password'
+$env:ORDER_SERVICE_PORT = '18000'
+$env:PAYMENT_SERVICE_PORT = '18001'
+$env:ORDERS_DB_PORT = '35432'
+$env:PAYMENTS_DB_PORT = '35433'
+$env:KAFKA_PORT = '29094'
 docker compose -p mvp080-cold up -d --wait kafka
 docker compose -p mvp080-cold stop kafka
 docker compose -p mvp080-cold up --build -d --wait order-service
 docker compose -p mvp080-cold ps --all
-curl -i http://127.0.0.1:8000/ready
-curl -i --json '{"amount_minor":1250,"currency":"RUB"}' http://127.0.0.1:8000/orders
+curl -i http://127.0.0.1:18000/ready
+curl -i --json '{"amount_minor":1250,"currency":"RUB"}' http://127.0.0.1:18000/orders
 ```
 
 В списке контейнеров `kafka` имеет статус `Exited`, `kafka-init` отсутствует. Ожидаемые ответы HTTP - `200` и `201`.
@@ -111,7 +122,7 @@ curl -i --json '{"amount_minor":1250,"currency":"RUB"}' http://127.0.0.1:8000/or
 docker compose -p mvp080-cold exec -T orders-db psql -U orders -d orders -c "SELECT id, status FROM orders WHERE id = '<order_id>'"
 docker compose -p mvp080-cold exec -T orders-db psql -U orders -d orders -c "SELECT event_id, topic, published_at FROM outbox WHERE order_id = '<order_id>'"
 docker compose -p mvp080-cold up --build -d --wait payment-service
-curl -i http://127.0.0.1:8000/orders/<order_id>
+curl -i http://127.0.0.1:18000/orders/<order_id>
 ```
 
 Последний запуск поднимет Kafka, инициализатор и Payment Service. Order Service продолжит работу в исходном контейнере.
@@ -144,18 +155,57 @@ docker compose logs --no-log-prefix order-service payment-service | Select-Strin
 
 ### Переменные окружения
 
-Демонстрационные значения уже заданы в Compose. [Пример `.env`](.env.example) можно использовать как шаблон для `docker compose --env-file <файл> up --build -d --wait`.
+Настройки сети и пути к секретам по умолчанию заданы в Compose. [Пример `.env`](.env.example) можно использовать
+как шаблон для `docker compose --env-file <файл> up --build -d --wait`.
 
 | Переменные | Назначение |
 |---|---|
 | `LOG_LEVEL` | Минимальный уровень прикладных JSON-логов, по умолчанию `INFO` |
 | `ORDER_SERVICE_PORT`, `PAYMENT_SERVICE_PORT` | HTTP-порты хоста, по умолчанию `8000`, `8001` |
 | `ORDERS_DB_PORT`, `PAYMENTS_DB_PORT`, `KAFKA_PORT` | Порты хоста для PostgreSQL и Kafka, по умолчанию `25432`, `25433`, `19092` |
-| `ORDERS_DATABASE_URL`, `PAYMENTS_DATABASE_URL` | URL PostgreSQL сервиса и его миграции, внутри Compose используются `orders-db:5432` и `payments-db:5432` |
+| `ORDERS_DB_SECRET_FILE`, `PAYMENTS_DB_SECRET_FILE` | Пути на хосте к файлам паролей, по умолчанию внутри `.secrets/` |
+| `ORDERS_DATABASE_URL`, `PAYMENTS_DATABASE_URL` | Строки подключения для локального запуска Python и Alembic. В Compose используются адреса `orders-db:5432` и `payments-db:5432` без паролей |
+| `ORDERS_DATABASE_PASSWORD_FILE`, `PAYMENTS_DATABASE_PASSWORD_FILE` | Путь к файлу пароля для Python и Alembic. Compose задаёт его внутри контейнера |
 | `KAFKA_BOOTSTRAP_SERVERS` | Адрес брокера для сервисов, внутри сети Compose `kafka:29092`, с хоста `127.0.0.1:19092` |
 | `SERVICE_HOST` | Адрес привязки HTTP внутри процесса. Compose задает `0.0.0.0`, локальный запуск по умолчанию использует `127.0.0.1` |
 
-Compose публикует все порты только на loopback. Учетные данные в примере предназначены для локального стенда.
+Compose публикует все порты только на loopback. При запуске Python или Alembic вне Docker можно по-прежнему
+передать существующий `*_DATABASE_URL` через окружение либо указать URL и отдельный `*_DATABASE_PASSWORD_FILE`.
+
+## Управление секретами
+
+`uv run scripts/init_secrets.py` генерирует независимые пароли из криптографически стойких случайных данных
+и сохраняет их в `.secrets/orders-db-password` и `.secrets/payments-db-password`. При повторном запуске
+валидные файлы сохраняются. Пустой, повреждённый или совпадающий с паролем другой БД секрет вызывает ошибку.
+Оба файла содержат по одной строке UTF-8 с необязательным переводом строки LF. Специальные символы можно записывать
+напрямую, без URL-кодирования.
+
+Compose монтирует каждый файл только в PostgreSQL, миграцию и приложение соответствующей БД.
+PostgreSQL получает путь через `POSTGRES_PASSWORD_FILE`. Python и Alembic подставляют содержимое файла в объект
+SQLAlchemy URL. В конфигурации контейнеров видны пути к секретам и адреса БД. Сами значения хранятся на хосте,
+исключены из Git и контекста сборки, читаются из монтируемых файлов и не передаются в аргументах команд.
+
+Локальный Docker Compose монтирует обычные файлы. Содержимое хранится открытым текстом на диске и доступно
+пользователям с правами на каталог секретов или администрирование Docker. На Linux генератор создаёт каталог с
+режимом `0700` и файлы с режимом `0644`, чтобы их мог прочитать непривилегированный процесс внутри контейнера.
+При ручной настройке используйте отдельный закрытый каталог на хосте и убедитесь, что файлы читаются из контейнера.
+Переопределённые пути держите в `.secrets/` или вне контекста сборки. Демо и интеграционные тесты создают свои пары
+во временных каталогах, которые удаляются при выходе.
+
+### Существующий стенд и ротация
+
+При обычном перезапуске используйте те же файлы и тома. PostgreSQL применяет `POSTGRES_PASSWORD_FILE` при
+инициализации нового тома. Для уже созданной БД новый пароль нужно также назначить роли внутри PostgreSQL.
+
+1. Создайте недостающие файлы при переходе со старого стенда. Для ротации запишите новые значения в соответствующие
+   файлы через локальный редактор.
+2. Остановите приложения командой `docker compose stop order-service payment-service`. Запустите только базы
+   командой `docker compose up -d --wait orders-db payments-db`, сохранив текущие тома.
+3. Войдите в Orders DB через `docker compose exec orders-db psql -U orders -d orders` и выполните `\password orders`.
+   В Payments DB войдите через `docker compose exec payments-db psql -U payments -d payments` и выполните
+   `\password payments`. Для каждой изменяемой роли введите пароль из её файла по запросу `psql`.
+4. Выполните `docker compose up --build -d --force-recreate --wait`. Compose заново монтирует файлы, применяет
+   миграции и проверяет готовность приложений. Данные остаются в тех же именованных томах.
 
 ## Проверки
 

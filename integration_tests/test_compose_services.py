@@ -6,13 +6,20 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from secrets import token_urlsafe
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import ROOT, run_compose
+from conftest import (
+    ROOT,
+    compose_secret_files,
+    run_compose,
+    stand_database_url,
+    stand_secret,
+)
 from httpx2 import Client
-from sqlalchemy import URL, Engine, create_engine, func, select, text, update
+from sqlalchemy import Engine, create_engine, func, select, text, update
 from sqlalchemy.pool import NullPool
 from testcontainers.compose import DockerCompose
 
@@ -20,16 +27,15 @@ from event_contracts.codec import decode_event
 from event_contracts.schemas import OrderCreated
 from order_service.persistence import orders, outbox
 from payment_service import persistence as payment_db
+from service_runtime.secrets import read_secret
 
 ORDER_BODY = {"amount_minor": 1250, "currency": "RUB"}
 
 
 @pytest.fixture
 def application_stack(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[DockerCompose]:
-    env_file = tmp_path / "empty.env"
-    env_file.touch()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         kafka_port = listener.getsockname()[1]
@@ -43,19 +49,16 @@ def application_stack(
     ):
         monkeypatch.setenv(var, "0")
     monkeypatch.setenv("KAFKA_PORT", str(kafka_port))
-    for var in (
-        "ORDERS_DATABASE_URL",
-        "PAYMENTS_DATABASE_URL",
-        "KAFKA_BOOTSTRAP_SERVERS",
-    ):
+    for var in ("KAFKA_BOOTSTRAP_SERVERS",):
         monkeypatch.delenv(var, raising=False)
-    stack = DockerCompose(
-        ROOT, compose_file_name="compose.yaml", env_file=str(env_file)
-    )
-    try:
-        yield stack
-    finally:
-        run_compose(stack, "down", "--volumes", "--remove-orphans")
+    with compose_secret_files() as env_file:
+        stack = DockerCompose(
+            ROOT, compose_file_name="compose.yaml", env_file=str(env_file)
+        )
+        try:
+            yield stack
+        finally:
+            run_compose(stack, "down", "--volumes", "--remove-orphans")
 
 
 def up(stack: DockerCompose, *services: str) -> None:
@@ -79,17 +82,8 @@ def client(stack: DockerCompose, service: str, port: int) -> Client:
 
 
 def observer(stack: DockerCompose, role: str) -> Engine:
-    port = stack.get_service_port(f"{role}-db", 5432)
-    assert port is not None
     return create_engine(
-        URL.create(
-            "postgresql+psycopg",
-            username=role,
-            password=role,
-            host="127.0.0.1",
-            port=port,
-            database=role,
-        ),
+        stand_database_url(stack, role),
         poolclass=NullPool,
         connect_args={"connect_timeout": 5},
     )
@@ -123,6 +117,107 @@ def is_published(engine: Engine, event_id: UUID) -> bool:
 def logs(stack: DockerCompose, service: str) -> list[dict[str, object]]:
     result = run_compose(stack, "logs", "--no-color", "--no-log-prefix", service)
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def assert_secrets_hidden(output: str, passwords: list[str], source: str) -> None:
+    forms = (
+        variant
+        for value in passwords
+        for variant in (value, quote(value, safe=""), json.dumps(value)[1:-1])
+    )
+    if any(variant in output for variant in forms):
+        pytest.fail(f"Пароль попал в {source}", pytrace=False)
+
+
+def test_compose_secrets_stay_out_of_logs_and_survive_restart(
+    application_stack: DockerCompose, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = application_stack
+    passwords = []
+    for role in ("orders", "payments"):
+        file = stand_secret(stack, role)
+        password = read_secret(file) + " ' @:/?#[]%$!\"\\ "
+        file.write_text(password, encoding="utf-8")
+        passwords.append(password)
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    up(stack)
+
+    config = run_compose(stack, "config", "--format", "json").stdout
+    assert_secrets_hidden(config, passwords, "конфигурацию Compose")
+    services = json.loads(config)["services"]
+    for name in ("order", "payment"):
+        secret = f"{name}s_db_password"
+        for service in (f"{name}s-db", f"{name}-service", f"{name}-migrate"):
+            assert [entry["source"] for entry in services[service]["secrets"]] == [
+                secret
+            ]
+            container = run_compose(stack, "ps", "--all", "-q", service).stdout.strip()
+            inspected = subprocess.check_output(
+                ["docker", "inspect", container], text=True, timeout=10
+            )
+            assert_secrets_hidden(inspected, passwords, "конфигурацию контейнера")
+            image = json.loads(inspected)[0]["Image"]
+            image_config = subprocess.check_output(
+                ["docker", "image", "inspect", "--format", "{{json .Config}}", image],
+                text=True,
+                timeout=10,
+            )
+            assert_secrets_hidden(image_config, passwords, "конфигурацию образа")
+
+    with (
+        client(stack, "order-service", 8000) as orders_api,
+        client(stack, "payment-service", 8001) as payment_api,
+    ):
+        assert payment_api.get("/ready").status_code == 200
+        response = orders_api.post("/orders", json=ORDER_BODY)
+        assert response.status_code == 201
+        assert_secrets_hidden(response.text, passwords, "ответ HTTP")
+        order_id = UUID(response.json()["order_id"])
+        wait_until(lambda: terminal(orders_api, order_id), "оплата обработана")
+        expected = orders_api.get(f"/orders/{order_id}").json()
+
+    wrong_file = stand_secret(stack, "orders").with_name("wrong-password")
+    wrong_password = token_urlsafe(32)
+    wrong_file.write_text(wrong_password, encoding="utf-8")
+    wrong_file.chmod(0o644)
+    with monkeypatch.context() as environment:
+        environment.setenv("ORDERS_DB_SECRET_FILE", str(wrong_file))
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            run_compose(stack, "run", "--rm", "--no-deps", "-T", "order-service")
+    failed_start = failure.value.stdout + failure.value.stderr
+    assert_secrets_hidden(
+        failed_start, [*passwords, wrong_password], "ошибку подключения"
+    )
+    assert '"action": "Application startup failed. Exiting."' in failed_start
+    database_logs = run_compose(stack, "logs", "--no-log-prefix", "orders-db")
+    authentication = database_logs.stdout + database_logs.stderr
+    assert_secrets_hidden(
+        authentication, [*passwords, wrong_password], "журнал PostgreSQL"
+    )
+    assert "password authentication failed" in authentication
+
+    run_compose(
+        stack, "stop", "order-service", "payment-service", "orders-db", "payments-db"
+    )
+    up(stack)
+    with (
+        client(stack, "order-service", 8000) as orders_api,
+        client(stack, "payment-service", 8001) as payment_api,
+    ):
+        assert orders_api.get("/ready").status_code == 200
+        assert payment_api.get("/ready").status_code == 200
+        response = orders_api.get(f"/orders/{order_id}")
+        assert response.json() == expected
+        assert_secrets_hidden(response.text, passwords, "ответ HTTP после перезапуска")
+
+    all_logs = run_compose(stack, "logs", "--no-color", "--no-log-prefix")
+    assert_secrets_hidden(
+        all_logs.stdout + all_logs.stderr, passwords, "журналы Compose"
+    )
+    order_logs = logs(stack, "order-service")
+    assert {"INFO", "DEBUG"} <= {
+        entry["level"] for entry in order_logs if entry["order_id"] == str(order_id)
+    }
 
 
 @pytest.mark.parametrize(

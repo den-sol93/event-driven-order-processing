@@ -3,10 +3,12 @@ x-app: &app
   build: .
 
 x-orders-database: &orders-database
-  ORDERS_DATABASE_URL: ${ORDERS_DATABASE_URL:-postgresql+psycopg://orders:orders@orders-db:5432/orders}
+  ORDERS_DATABASE_URL: postgresql+psycopg://orders@orders-db:5432/orders
+  ORDERS_DATABASE_PASSWORD_FILE: /run/secrets/orders_db_password
 
 x-payments-database: &payments-database
-  PAYMENTS_DATABASE_URL: ${PAYMENTS_DATABASE_URL:-postgresql+psycopg://payments:payments@payments-db:5432/payments}
+  PAYMENTS_DATABASE_URL: postgresql+psycopg://payments@payments-db:5432/payments
+  PAYMENTS_DATABASE_PASSWORD_FILE: /run/secrets/payments_db_password
 
 x-service: &service
   <<: *app
@@ -17,6 +19,7 @@ services:
   order-migrate:
     <<: *app
     environment: *orders-database
+    secrets: [orders_db_password]
     command: ["alembic", "-c", "migrations/order/alembic.ini", "upgrade", "head"]
     depends_on:
       orders-db:
@@ -25,6 +28,7 @@ services:
   payment-migrate:
     <<: *app
     environment: *payments-database
+    secrets: [payments_db_password]
     command: ["alembic", "-c", "migrations/payment/alembic.ini", "upgrade", "head"]
     depends_on:
       payments-db:
@@ -33,6 +37,7 @@ services:
   order-service:
     <<: *service
     command: ["order-service"]
+    secrets: [orders_db_password]
     environment:
       <<: *orders-database
       SERVICE_HOST: 0.0.0.0
@@ -54,6 +59,7 @@ services:
   payment-service:
     <<: *service
     command: ["payment-service"]
+    secrets: [payments_db_password]
     environment:
       <<: *payments-database
       SERVICE_HOST: 0.0.0.0
@@ -79,7 +85,8 @@ services:
     environment:
       POSTGRES_DB: orders
       POSTGRES_USER: orders
-      POSTGRES_PASSWORD: orders
+      POSTGRES_PASSWORD_FILE: /run/secrets/orders_db_password
+    secrets: [orders_db_password]
     volumes:
       - orders-data:/var/lib/postgresql
     healthcheck:
@@ -95,7 +102,8 @@ services:
     environment:
       POSTGRES_DB: payments
       POSTGRES_USER: payments
-      POSTGRES_PASSWORD: payments
+      POSTGRES_PASSWORD_FILE: /run/secrets/payments_db_password
+    secrets: [payments_db_password]
     volumes:
       - payments-data:/var/lib/postgresql
     healthcheck:
@@ -150,6 +158,12 @@ services:
             --create --if-not-exists --topic "$$topic" --partitions 3 \
             --replication-factor 1 --config cleanup.policy=delete --config retention.ms=604800000
         done
+
+secrets:
+  orders_db_password:
+    file: ${ORDERS_DB_SECRET_FILE:-.secrets/orders-db-password}
+  payments_db_password:
+    file: ${PAYMENTS_DB_SECRET_FILE:-.secrets/payments-db-password}
 
 volumes:
   orders-data:
