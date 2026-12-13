@@ -17,6 +17,7 @@ GROUP = "payment-service.v1"
 KAFKA_BIN = "/opt/kafka/bin"
 POLL_INTERVAL = 0.25
 POLL_TIMEOUT = 30
+RECOVERY_TIMEOUT = 90
 
 
 @dataclass(frozen=True)
@@ -96,8 +97,10 @@ class Demo:
             started_at,
         )
 
-    def wait_terminal(self, order: Order) -> dict[str, Any]:
-        deadline = monotonic() + POLL_TIMEOUT
+    def wait_terminal(
+        self, order: Order, *, timeout: int = POLL_TIMEOUT
+    ) -> dict[str, Any]:
+        deadline = monotonic() + timeout
         path = f"/orders/{order.id}"
         while monotonic() < deadline:
             status, current = request(self.api, path)
@@ -385,7 +388,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             self.compose(
                 "up", "-d", "--wait", "--wait-timeout", "60", "kafka", timeout=90
             )
-            terminal = self.wait_terminal(outage)
+            terminal = self.wait_terminal(outage, timeout=RECOVERY_TIMEOUT)
             recovery_ms = elapsed_ms(recovery_started)
             if order_container != self.compose("ps", "-q", "order-service"):
                 raise RuntimeError(
