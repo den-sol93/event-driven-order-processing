@@ -36,6 +36,7 @@ services:
     environment:
       <<: *orders-database
       SERVICE_HOST: 0.0.0.0
+      LOG_LEVEL: ${LOG_LEVEL-INFO}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
     depends_on:
       orders-db:
@@ -56,6 +57,7 @@ services:
     environment:
       <<: *payments-database
       SERVICE_HOST: 0.0.0.0
+      LOG_LEVEL: ${LOG_LEVEL-INFO}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
     depends_on:
       payments-db:

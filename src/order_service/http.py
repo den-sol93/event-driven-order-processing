@@ -1,6 +1,7 @@
 """HTTP-эндпоинты и управление ресурсами Order Service."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -20,6 +21,8 @@ from order_service.result_repository import postgres_result_transactions
 from outbox_publisher.runtime import run_publisher
 from service_runtime.http import health
 from service_runtime.lifecycle import Lifecycle, Worker
+
+logger = logging.getLogger(__name__)
 
 OrderId = Annotated[
     str,
@@ -94,6 +97,7 @@ def create_app(
 
     @app.post("/orders", status_code=status.HTTP_201_CREATED)
     async def create_order(request: CreateOrderRequest) -> Order:
+        logger.debug("Create order HTTP request received")
         if lifecycle.stopping.is_set():
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

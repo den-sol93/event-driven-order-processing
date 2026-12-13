@@ -7,6 +7,7 @@ from sqlalchemy import URL, make_url
 
 from outbox_publisher.runtime import run_publisher
 from payment_service.persistence import create_database, outbox
+from service_runtime.http import configure_logging
 
 
 async def publish_payments(database_url: URL, bootstrap_servers: str) -> None:
@@ -18,6 +19,7 @@ async def publish_payments(database_url: URL, bootstrap_servers: str) -> None:
 
 
 def main() -> None:
+    configure_logging("payment-service")
     asyncio.run(
         publish_payments(
             make_url(os.environ["PAYMENTS_DATABASE_URL"]),

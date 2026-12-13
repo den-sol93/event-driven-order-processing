@@ -4,6 +4,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from math import inf
+from time import perf_counter
 from typing import Protocol
 from uuid import UUID
 
@@ -36,7 +37,13 @@ class OutboxStore(Protocol):
 
 
 class MessageSender(Protocol):
-    async def send(self, topic: str, key: bytes, payload: bytes) -> None: ...
+    async def send(self, topic: str, key: bytes, payload: bytes) -> PublishAck: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PublishAck:
+    partition: int
+    offset: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,27 +90,41 @@ class OutboxPublisher:
             "event_id": str(message.event_id),
             "order_id": str(message.order_id),
             "correlation_id": str(message.correlation_id),
+            "topic": message.topic,
+            "attempt": message.attempts + 1,
         }
+        logger.debug("Outbox event claimed", extra=context)
+        started = perf_counter()
         try:
             async with asyncio.timeout(self._policy.publish_timeout):
-                await self._sender.send(
+                logger.debug("Kafka send started", extra=context)
+                ack = await self._sender.send(
                     message.topic,
                     str(message.order_id).encode("ascii"),
                     message.payload,
                 )
         except (PublishUnavailable, TimeoutError) as error:
             delay = self._policy.retry_delay(message.attempts)
+            retry = {
+                **context,
+                "attempt": message.attempts + 2,
+                "reason": type(error).__name__,
+                "delay_seconds": delay,
+            }
+            logger.debug("Outbox retry requested", extra=retry)
             recorded = await self._store.reschedule(message, delay)
             if recorded:
-                logger.warning(
-                    "Outbox retry scheduled",
-                    extra={
-                        **context,
-                        "reason": type(error).__name__,
-                        "delay_seconds": delay,
-                    },
-                )
+                logger.warning("Outbox retry scheduled", extra=retry)
         else:
+            logger.debug(
+                "Kafka ACK received",
+                extra={
+                    **context,
+                    "partition": ack.partition,
+                    "offset": ack.offset,
+                    "duration_ms": round((perf_counter() - started) * 1000, 3),
+                },
+            )
             recorded = await self._store.mark_published(message)
             if recorded:
                 logger.info("Outbox event published", extra=context)

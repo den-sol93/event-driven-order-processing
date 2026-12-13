@@ -1,0 +1,16 @@
+services:
+  orders-db:
+    ports: !reset []
+
+  payments-db:
+    ports: !reset []
+
+  payment-service:
+    ports: !reset []
+
+  kafka:
+    ports: !reset []
+
+  order-service:
+    ports: !override
+      - "127.0.0.1::8000"

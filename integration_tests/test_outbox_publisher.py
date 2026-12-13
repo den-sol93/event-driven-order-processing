@@ -24,7 +24,12 @@ from event_contracts.schemas import (
     PaymentCompletedPayload,
 )
 from order_service import persistence as orders
-from outbox_publisher.application import MessageSender, OutboxPublisher, PublishPolicy
+from outbox_publisher.application import (
+    MessageSender,
+    OutboxPublisher,
+    PublishAck,
+    PublishPolicy,
+)
 from outbox_publisher.kafka import KafkaSender
 from outbox_publisher.postgres import PostgresOutbox
 from outbox_publisher.runtime import run_publisher
@@ -171,13 +176,15 @@ class PausedSender:
         self.reached = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def send(self, topic: str, key: bytes, payload: bytes) -> None:
+    async def send(self, topic: str, key: bytes, payload: bytes) -> PublishAck:
         if self.after_ack:
-            await self.sender.send(topic, key, payload)
+            ack = await self.sender.send(topic, key, payload)
+            self.reached.set()
+            await self.release.wait()
+            return ack
         self.reached.set()
         await self.release.wait()
-        if not self.after_ack:
-            await self.sender.send(topic, key, payload)
+        return await self.sender.send(topic, key, payload)
 
 
 async def expire_lease(engine: AsyncEngine, table: Table, event_id: UUID) -> None:

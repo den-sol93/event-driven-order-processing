@@ -1,8 +1,10 @@
 """Показать обработку заказа и восстановление после остановки Kafka."""
 
+import argparse
 import json
 import os
 import subprocess
+import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic, sleep
@@ -12,10 +14,10 @@ from uuid import UUID, uuid4
 
 TOPIC = "orders.events.v1"
 GROUP = "payment-service.v1"
-ORDER_API = "http://127.0.0.1:8000"
 KAFKA_BIN = "/opt/kafka/bin"
 POLL_INTERVAL = 0.25
 POLL_TIMEOUT = 30
+RECOVERY_TIMEOUT = 90
 
 
 @dataclass(frozen=True)
@@ -41,48 +43,98 @@ def emit(**fields: object) -> None:
     print(json.dumps(fields, ensure_ascii=False), flush=True)
 
 
-def request(path: str, *, data: bytes | None = None) -> tuple[int, dict[str, Any]]:
+def request(
+    api: str, path: str, *, data: bytes | None = None
+) -> tuple[int, dict[str, Any]]:
     headers = {"Content-Type": "application/json"} if data is not None else {}
     opener = build_opener(ProxyHandler({}))
-    with opener.open(Request(f"{ORDER_API}{path}", data, headers), timeout=5) as reply:
+    with opener.open(Request(f"{api}{path}", data, headers), timeout=5) as reply:
         return reply.status, json_object(reply.read())
 
 
-def new_order() -> Order:
-    started_at = monotonic()
-    status, order = request("/orders", data=b'{"amount_minor":1250,"currency":"RUB"}')
-    post_ms = elapsed_ms(started_at)
-    if status != 201 or order["status"] != "pending_payment":
-        raise RuntimeError("Expected HTTP 201 and pending_payment from POST /orders")
-    return Order(
-        str(UUID(order["order_id"])),
-        str(UUID(order["correlation_id"])),
-        post_ms,
-        started_at,
-    )
-
-
-def wait_terminal(order: Order) -> dict[str, Any]:
-    deadline = monotonic() + POLL_TIMEOUT
-    while monotonic() < deadline:
-        status, current = request(f"/orders/{order.id}")
-        if status != 200:
-            raise RuntimeError("Expected HTTP 200 from GET /orders")
-        if current["status"] in {"paid", "payment_failed"}:
-            return current
-        sleep(POLL_INTERVAL)
-    raise TimeoutError(f"Order {order.id} did not reach a terminal status")
-
-
 class Demo:
-    def __init__(self) -> None:
-        self.project = f"mvp110-demo-{uuid4().hex[:12]}"
+    def __init__(self, *, interactive: bool = False) -> None:
+        self.project = f"mvp120-demo-{uuid4().hex[:12]}"
+        self.interactive = interactive
+        self.api = ""
         # Значения примера перекрывают настройки вызывающей оболочки только для Compose.
         self.settings = os.environ.copy()
         for line in Path(".env.example").read_text(encoding="utf-8").splitlines():
             if line and not line.startswith("#"):
                 name, value = line.split("=", 1)
                 self.settings[name] = value
+        if interactive:
+            self.settings["LOG_LEVEL"] = "DEBUG"
+
+    def pause(self, explanation: str) -> None:
+        if self.interactive:
+            print(f"\n{explanation}", flush=True)
+            while input("Enter — продолжить, s — открыть Swagger UI: ").lower() == "s":
+                url = f"{self.api}/docs"
+                if not webbrowser.open(url):
+                    print(f"Откройте Swagger UI по адресу {url}", flush=True)
+
+    def show(self, title: str, **fields: object) -> None:
+        if self.interactive:
+            print(title, flush=True)
+            emit(**fields)
+
+    def new_order(self) -> Order:
+        started_at = monotonic()
+        status, order = request(
+            self.api, "/orders", data=b'{"amount_minor":1250,"currency":"RUB"}'
+        )
+        post_ms = elapsed_ms(started_at)
+        self.show("Ответ POST /orders", http_status=status, body=order)
+        if status != 201 or order["status"] != "pending_payment":
+            raise RuntimeError(
+                "Expected HTTP 201 and pending_payment from POST /orders"
+            )
+        return Order(
+            str(UUID(order["order_id"])),
+            str(UUID(order["correlation_id"])),
+            post_ms,
+            started_at,
+        )
+
+    def wait_terminal(
+        self, order: Order, *, timeout: int = POLL_TIMEOUT
+    ) -> dict[str, Any]:
+        deadline = monotonic() + timeout
+        path = f"/orders/{order.id}"
+        while monotonic() < deadline:
+            status, current = request(self.api, path)
+            if status != 200:
+                raise RuntimeError("Expected HTTP 200 from GET /orders")
+            if current["status"] in {"paid", "payment_failed"}:
+                self.show(f"Ответ GET {path}", http_status=status, body=current)
+                return current
+            sleep(POLL_INTERVAL)
+        raise TimeoutError(f"Order {order.id} did not reach a terminal status")
+
+    def show_logs(self, order: Order) -> None:
+        if not self.interactive:
+            return
+        lines = self.compose(
+            "logs", "--no-color", "--no-log-prefix", "order-service", "payment-service"
+        )
+        records = []
+        for line in lines.splitlines():
+            record = json_object(line)
+            if (
+                record["order_id"] == order.id
+                and record["correlation_id"] == order.correlation_id
+                and (
+                    record["level"] == "DEBUG"
+                    or record["action"] == "Outbox retry scheduled"
+                )
+            ):
+                records.append(record)
+        if not records:
+            raise RuntimeError(f"No diagnostics found for order {order.id}")
+        print("Записи из журналов сервисов для этого заказа", flush=True)
+        for record in sorted(records, key=lambda entry: entry["time"]):
+            print(json.dumps(record, ensure_ascii=False), flush=True)
 
     def compose(self, *args: str, timeout: int = 30) -> str:
         command = [
@@ -90,6 +142,8 @@ class Demo:
             "compose",
             "--file",
             "compose.yaml",
+            "--file",
+            "compose.demo.yaml",
             "--env-file",
             ".env.example",
             "--project-name",
@@ -114,7 +168,8 @@ class Demo:
         query = f"""
 SELECT json_build_object(
     'order_id', o.id, 'correlation_id', o.correlation_id, 'status', o.status,
-    'event_id', b.event_id, 'topic', b.topic, 'published_at', b.published_at
+    'event_id', b.event_id, 'topic', b.topic, 'published_at', b.published_at,
+    'attempts', b.attempts
 )
 FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
 """
@@ -160,7 +215,9 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 offsets[int(fields[2])] = int(fields[3])
         return offsets
 
-    def check_record(self, partition: int, offset: int, outbox: dict[str, Any]) -> None:
+    def record_matches(
+        self, partition: int, offset: int, outbox: dict[str, Any]
+    ) -> bool:
         result = self.compose(
             "exec",
             "-T",
@@ -186,11 +243,13 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
         if len(result) != 1:
             raise RuntimeError("Expected one Kafka record")
         offset_field, key, payload = result[0].split("\t", 2)
+        if offset_field != f"Offset:{offset}":
+            raise RuntimeError("Unexpected Kafka record offset")
+        if key != outbox["order_id"]:
+            return False
         event = json_object(payload)
         if (
-            offset_field != f"Offset:{offset}"
-            or key != outbox["order_id"]
-            or event["event_type"] != "order.created"
+            event["event_type"] != "order.created"
             or outbox["topic"] != TOPIC
             or any(
                 event[field] != outbox[field]
@@ -198,25 +257,33 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             )
         ):
             raise RuntimeError("Kafka, PostgreSQL and HTTP refer to different data")
+        return True
 
     def wait_delivery(
         self, order: Order, terminal: dict[str, Any], previous: dict[int, int]
     ) -> tuple[dict[str, Any], dict[str, object], dict[int, int]]:
         deadline = monotonic() + POLL_TIMEOUT
+        checked = previous.copy()
         while monotonic() < deadline:
             outbox = self.outbox(order)
             current = self.offsets()
-            advanced = [
-                partition
-                for partition, position in current.items()
-                if position > previous.get(partition, 0)
-            ]
-            if len(advanced) > 1:
-                raise RuntimeError("More than one partition advanced on the demo topic")
-            if outbox["published_at"] and advanced:
-                partition = advanced[0]
-                offset = current[partition] - 1
-                self.check_record(partition, offset, outbox)
+            if not outbox["published_at"]:
+                sleep(POLL_INTERVAL)
+                continue
+            for partition, position in current.items():
+                match = next(
+                    (
+                        offset
+                        for offset in range(
+                            position - 1, checked.get(partition, 0) - 1, -1
+                        )
+                        if self.record_matches(partition, offset, outbox)
+                    ),
+                    None,
+                )
+                checked[partition] = position
+                if match is None:
+                    continue
                 if (
                     terminal["order_id"] != order.id
                     or terminal["correlation_id"] != order.correlation_id
@@ -230,7 +297,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 kafka = {
                     "group": GROUP,
                     "partition": partition,
-                    "record_offset": offset,
+                    "record_offset": match,
                     "committed_before": previous.get(partition),
                     "committed_after": current[partition],
                 }
@@ -242,17 +309,30 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
 
     def run(self) -> None:
         try:
+            if self.interactive:
+                print(
+                    f"Запускаем изолированный стенд {self.project} с LOG_LEVEL=DEBUG."
+                )
             self.compose(
                 "up", "--build", "-d", "--wait", "--wait-timeout", "60", timeout=600
             )
+            self.api = f"http://{self.compose('port', 'order-service', '8000')}"
             order_container = self.compose("ps", "-q", "order-service")
+            self.pause(
+                f"Swagger UI доступен по адресу {self.api}/docs. "
+                "Создадим заказ при работающей Kafka и дождёмся результата оплаты."
+            )
             initial_offsets = self.offsets()
-            normal = new_order()
-            terminal = wait_terminal(normal)
+            normal = self.new_order()
+            terminal = self.wait_terminal(normal)
             normal_ms = elapsed_ms(normal.started_at)
             outbox, kafka, normal_offsets = self.wait_delivery(
                 normal, terminal, initial_offsets
             )
+            self.show(
+                "PostgreSQL и подтверждённая позиция Kafka", outbox=outbox, kafka=kafka
+            )
+            self.show_logs(normal)
             emit(
                 stage="normal",
                 post_status=201,
@@ -264,11 +344,15 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 kafka=kafka,
             )
 
+            self.pause(
+                "Остановим Kafka и создадим ещё один заказ через тот же HTTP API."
+            )
             self.compose("stop", "kafka")
             if not self.compose("ps", "--status", "exited", "-q", "kafka"):
                 raise RuntimeError("Kafka is still running")
-            readiness, _ = request("/ready")
-            outage = new_order()
+            readiness, body = request(self.api, "/ready")
+            self.show("Ответ GET /ready", http_status=readiness, body=body)
+            outage = self.new_order()
             pending = self.outbox(outage)
             if (
                 readiness != 200
@@ -279,6 +363,16 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 raise RuntimeError(
                     "Expected readiness and a committed order with unpublished outbox"
                 )
+            self.show(
+                "PostgreSQL сохранил заказ и outbox при остановленной Kafka",
+                outbox=pending,
+            )
+            if self.interactive:
+                deadline = monotonic() + POLL_TIMEOUT
+                while pending["attempts"] == 0 and monotonic() < deadline:
+                    sleep(POLL_INTERVAL)
+                    pending = self.outbox(outage)
+            self.show_logs(outage)
             emit(
                 stage="broker_stopped",
                 readiness_status=readiness,
@@ -287,11 +381,14 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 outbox=pending,
             )
 
+            self.pause(
+                "Запустим Kafka и проследим доставку события для того же заказа."
+            )
             recovery_started = monotonic()
             self.compose(
                 "up", "-d", "--wait", "--wait-timeout", "60", "kafka", timeout=90
             )
-            terminal = wait_terminal(outage)
+            terminal = self.wait_terminal(outage, timeout=RECOVERY_TIMEOUT)
             recovery_ms = elapsed_ms(recovery_started)
             if order_container != self.compose("ps", "-q", "order-service"):
                 raise RuntimeError(
@@ -300,6 +397,12 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             outbox, kafka, _ = self.wait_delivery(outage, terminal, normal_offsets)
             if outbox["event_id"] != pending["event_id"]:
                 raise RuntimeError("The event_id changed")
+            self.show(
+                "PostgreSQL после восстановления и подтверждённая позиция Kafka",
+                outbox=outbox,
+                kafka=kafka,
+            )
+            self.show_logs(outage)
             emit(
                 stage="recovered",
                 get_status=200,
@@ -308,9 +411,21 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 outbox=outbox,
                 kafka=kafka,
             )
+            self.pause(
+                "Обработка завершена. Стенд демо будет удалён после продолжения."
+            )
         finally:
-            self.compose("down", "--volumes", timeout=90)
+            self.compose("down", "--volumes", "--rmi", "local", timeout=90)
 
 
 if __name__ == "__main__":
-    Demo().run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="показать этапы с паузами и DEBUG-логами",
+    )
+    try:
+        Demo(interactive=parser.parse_args().interactive).run()
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

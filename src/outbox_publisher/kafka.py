@@ -7,8 +7,13 @@ from math import inf
 
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError, KafkaTimeoutError, ProducerClosed
+from aiokafka.structs import RecordMetadata
 
-from outbox_publisher.application import DEFAULT_CLEANUP_TIMEOUT, PublishUnavailable
+from outbox_publisher.application import (
+    DEFAULT_CLEANUP_TIMEOUT,
+    PublishAck,
+    PublishUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +31,7 @@ class KafkaSender:
         self._cleanup_timeout = cleanup_timeout
         self._producer: AIOKafkaProducer | None = None
 
-    async def send(self, topic: str, key: bytes, payload: bytes) -> None:
+    async def send(self, topic: str, key: bytes, payload: bytes) -> PublishAck:
         try:
             if self._producer is None:
                 # В aiokafka 0.15 конструкторы клиентов не имеют аннотаций типов.
@@ -37,7 +42,9 @@ class KafkaSender:
                     request_timeout_ms=3000,
                 )
                 await self._producer.start()  # type: ignore[no-untyped-call]
-            await self._producer.send_and_wait(topic, payload, key=key)  # type: ignore[no-untyped-call]
+            metadata: RecordMetadata = await self._producer.send_and_wait(  # type: ignore[no-untyped-call]
+                topic, payload, key=key
+            )
         except asyncio.CancelledError:
             try:
                 await self.close()
@@ -52,6 +59,7 @@ class KafkaSender:
                 raise
             await self.close()
             raise PublishUnavailable(type(error).__name__) from error
+        return PublishAck(metadata.partition, metadata.offset)
 
     async def close(self) -> None:
         if self._producer is not None:

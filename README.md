@@ -66,15 +66,21 @@ curl -i http://127.0.0.1:8000/orders/<order_id>
 
 ## Демо отказа и восстановления
 
-Из корня проекта запустить Docker Engine и выполнить команду с Python из `.python-version`.
+Запустите Docker Engine с Linux-контейнерами и выполните из корня проекта одну из команд.
 
 ```text
-python scripts/demo.py
+uv run scripts/demo.py
+uv run scripts/demo.py --interactive
 ```
 
-Демо использует стандартную библиотеку Python и Docker Compose.
-Освободить порты `8000`, `8001`, `19092`, `25432` и `25433`, если они заняты другим стендом.
-Скрипт использует настройки из `.env.example`, создает отдельный проект Compose и удаляет его контейнеры и тома после запуска, в том числе при ошибке.
+Демо требует Docker Compose 2.24.4 или новее. Каждый прогон использует свой Compose-проект, сеть и тома. PostgreSQL,
+Kafka и Payment Service доступны внутри сети демо. Docker назначает свободный loopback-порт для Order Service,
+поэтому основной стенд может работать одновременно с демо. Скрипт удаляет контейнеры, сеть, тома и образы своего проекта
+после завершения, при исключении и при прерывании через Ctrl+C.
+
+Автоматический режим выводит три строки JSON. Интерактивный режим включает `LOG_LEVEL=DEBUG`, показывает реальные
+HTTP-ответы, строки PostgreSQL, позиции Kafka и журналы обоих сервисов для выбранного заказа. Между этапами нажимайте
+Enter. Клавиша `s` с последующим Enter открывает Swagger UI, адрес которого также выводится в начале прогона.
 
 | Этап (поле `stage`) | Что показывает строка JSON |
 |---|---|
@@ -114,8 +120,25 @@ curl -i http://127.0.0.1:8000/orders/<order_id>
 
 ### Остановка и логи
 
+`LOG_LEVEL` задаёт минимальный уровень прикладных логов обоих сервисов. Значения — `DEBUG`, `INFO` (по умолчанию),
+`WARNING`, `ERROR`, `CRITICAL`. Регистр и пробелы по краям игнорируются. Некорректное значение прерывает запуск
+сервиса. Уровень сторонних библиотек при этом остаётся прежним. Логи сервисов выводятся в JSON.
+
+Для основного стенда задайте `LOG_LEVEL=DEBUG` в `.env` либо передайте отдельный файл через `--env-file`.
+Пример для PowerShell.
+
+```powershell
+$env:LOG_LEVEL = 'DEBUG'
+docker compose up --build -d --wait
+docker compose logs --no-log-prefix order-service payment-service
+docker compose logs --no-log-prefix order-service payment-service | Select-String -SimpleMatch '<order_id>'
+```
+
+Для поиска подставьте `order_id` или `correlation_id` из ответа `POST /orders`. Поле `event_id` связывает
+публикацию и получение одного события, а `correlation_id` связывает заказ с событием результата оплаты.
+В DEBUG-записях Kafka `offset` указывает позицию записи, а `committed_offset` — следующую позицию группы.
+
 `docker compose stop order-service payment-service` подает SIGTERM обоим процессам. В логах видно завершение HTTP и фоновой работы.
-`order_id`, `event_id` и `correlation_id` в выводе `docker compose logs --no-log-prefix order-service payment-service`.
 `docker compose down` - удаляет контейнеры, данные сохраняются в именованных томах.
 Для холодного сценария - добавить `-p mvp080-cold` после `docker compose` в каждой из команд.
 
@@ -125,6 +148,7 @@ curl -i http://127.0.0.1:8000/orders/<order_id>
 
 | Переменные | Назначение |
 |---|---|
+| `LOG_LEVEL` | Минимальный уровень прикладных JSON-логов, по умолчанию `INFO` |
 | `ORDER_SERVICE_PORT`, `PAYMENT_SERVICE_PORT` | HTTP-порты хоста, по умолчанию `8000`, `8001` |
 | `ORDERS_DB_PORT`, `PAYMENTS_DB_PORT`, `KAFKA_PORT` | Порты хоста для PostgreSQL и Kafka, по умолчанию `25432`, `25433`, `19092` |
 | `ORDERS_DATABASE_URL`, `PAYMENTS_DATABASE_URL` | URL PostgreSQL сервиса и его миграции, внутри Compose используются `orders-db:5432` и `payments-db:5432` |

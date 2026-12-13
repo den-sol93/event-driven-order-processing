@@ -24,6 +24,7 @@ from outbox_publisher.application import (
     OutboxMessage,
     OutboxPublisher,
     OutboxStore,
+    PublishAck,
     PublishPolicy,
     PublishUnavailable,
 )
@@ -87,12 +88,13 @@ async def test_publish_records_only_the_observed_outcome(
 ) -> None:
     store = MagicMock(spec=OutboxStore)
     sender = MagicMock(spec=MessageSender)
+    sender.send.return_value = PublishAck(2, 17)
     store.claim.return_value = message
     store.mark_published.return_value = owned
     store.reschedule.return_value = owned
     if failure:
         sender.send.side_effect = PublishUnavailable("broker unavailable")
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG, logger="outbox_publisher.application"):
         assert await OutboxPublisher(store, sender, PublishPolicy()).publish_once()
     store.claim.assert_awaited_once_with(30.0)
     sender.send.assert_awaited_once_with(
@@ -104,7 +106,17 @@ async def test_publish_records_only_the_observed_outcome(
     else:
         store.mark_published.assert_awaited_once_with(message)
         store.reschedule.assert_not_awaited()
-    (record,) = caplog.records
+    assert caplog.messages[:2] == ["Outbox event claimed", "Kafka send started"]
+    expected = "Outbox retry requested" if failure else "Kafka ACK received"
+    diagnostic = next(entry for entry in caplog.records if entry.message == expected)
+    if failure:
+        assert vars(diagnostic)["attempt"] == 5
+        assert "Kafka ACK received" not in caplog.messages
+    else:
+        assert (vars(diagnostic)["partition"], vars(diagnostic)["offset"]) == (2, 17)
+        assert vars(diagnostic)["attempt"] == 4
+        assert vars(diagnostic)["duration_ms"] >= 0
+    record = caplog.records[-1]
     assert record.__dict__["event_id"] == str(message.event_id)
     assert record.__dict__["order_id"] == str(message.order_id)
     assert record.__dict__["correlation_id"] == str(message.correlation_id)
@@ -136,7 +148,12 @@ async def test_worker_finalizes_in_flight_publication_on_shutdown(
     store.mark_published.return_value = True
     sender = MagicMock(spec=MessageSender)
     stopping = asyncio.Event()
-    sender.send.side_effect = lambda *_: stopping.set()
+
+    def complete(*_: object) -> PublishAck:
+        stopping.set()
+        return PublishAck(0, 0)
+
+    sender.send.side_effect = complete
     await OutboxPublisher(store, sender, PublishPolicy()).run(stopping)
     store.mark_published.assert_awaited_once_with(message)
     store.claim.assert_awaited_once()
@@ -400,10 +417,13 @@ def test_payment_console_closes_database(monkeypatch: pytest.MonkeyPatch) -> Non
     engine.dispose = AsyncMock()
     database = MagicMock(return_value=(engine, sessions))
     worker = AsyncMock(side_effect=RuntimeError("worker failed"))
+    configure_logging = MagicMock()
     monkeypatch.setattr(payment_main, "create_database", database)
     monkeypatch.setattr(payment_main, "run_publisher", worker)
+    monkeypatch.setattr(payment_main, "configure_logging", configure_logging)
     with pytest.raises(RuntimeError, match="worker failed"):
         payment_main.main()
     assert database.call_args.args[0].database == "payments"
+    configure_logging.assert_called_once_with("payment-service")
     worker.assert_awaited_once_with(sessions, payment_outbox, "broker:9092")
     engine.dispose.assert_awaited_once()
