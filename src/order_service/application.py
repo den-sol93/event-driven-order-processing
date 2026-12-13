@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
@@ -49,17 +50,24 @@ class OrderService:
             created_at=datetime.now(UTC),
         )
         event_id = uuid4()
+        context = {
+            "order_id": str(order.order_id),
+            "event_id": str(event_id),
+            "correlation_id": str(order.correlation_id),
+        }
+        started = perf_counter()
         async with self._transactions() as transaction:
+            logger.debug("Order transaction started", extra=context)
             await transaction.add_order(order)
             await transaction.add_order_created(order, event_id)
-        logger.info(
-            "Order created",
+        logger.debug(
+            "Order transaction committed",
             extra={
-                "order_id": str(order.order_id),
-                "event_id": str(event_id),
-                "correlation_id": str(order.correlation_id),
+                **context,
+                "duration_ms": round((perf_counter() - started) * 1000, 3),
             },
         )
+        logger.info("Order created", extra=context)
         return order
 
     async def get_order(self, order_id: UUID) -> Order | None:

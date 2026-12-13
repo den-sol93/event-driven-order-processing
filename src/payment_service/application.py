@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
@@ -60,21 +61,30 @@ class PaymentService:
         self._simulate = simulate
 
     async def process(self, order: OrderRequest) -> None:
+        context = {
+            "order_id": str(order.order_id),
+            "event_id": str(order.event_id),
+            "correlation_id": str(order.correlation_id),
+        }
+        started = perf_counter()
         async with self._transactions() as transaction:
             if not await transaction.record_processed(order.event_id):
+                logger.debug("Duplicate order event detected", extra=context)
                 return
+            logger.debug("Payment processing started", extra=context)
             reason = await self._simulate(order.order_id)
             payment = Payment(uuid4(), order, datetime.now(UTC), reason)
             if not await transaction.add_payment(payment):
+                logger.debug("Existing payment detected", extra=context)
                 return
             result_event_id = uuid4()
             await transaction.add_result(payment, result_event_id)
-        logger.info(
-            "Payment result committed",
+        context["result_event_id"] = str(result_event_id)
+        logger.debug(
+            "Payment processing committed",
             extra={
-                "order_id": str(order.order_id),
-                "event_id": str(order.event_id),
-                "correlation_id": str(order.correlation_id),
-                "result_event_id": str(result_event_id),
+                **context,
+                "duration_ms": round((perf_counter() - started) * 1000, 3),
             },
         )
+        logger.info("Payment result committed", extra=context)

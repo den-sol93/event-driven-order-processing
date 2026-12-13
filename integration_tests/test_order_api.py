@@ -1,6 +1,7 @@
 """Проверки HTTP-контракта Order Service с PostgreSQL при отключенной Kafka."""
 
 import asyncio
+import logging
 import socket
 import time
 from datetime import datetime
@@ -207,24 +208,43 @@ async def assert_shutdown_drains_request(database_url: URL) -> None:
     ids=["outbox-insert", "commit"],
 )
 def test_outbox_failure_rolls_back_order(
-    orders_database: URL, install_failure: tuple[str, ...], remove_failure: str
+    orders_database: URL,
+    install_failure: tuple[str, ...],
+    remove_failure: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     observer = create_engine(orders_database, poolclass=NullPool)
     try:
         with observer.begin() as connection:
             for statement in install_failure:
                 connection.exec_driver_sql(statement)
-        with TestClient(
-            create_app(orders_database),
-            backend_options=LOOP_OPTIONS,
-            raise_server_exceptions=False,
-        ) as client:
+        with (
+            TestClient(
+                create_app(orders_database),
+                backend_options=LOOP_OPTIONS,
+                raise_server_exceptions=False,
+            ) as client,
+            caplog.at_level(logging.DEBUG, logger="order_service.application"),
+        ):
             assert client.post("/orders", json=ORDER_DATA).status_code == 500
+            assert "Order transaction started" in caplog.messages
+            assert "Order transaction committed" not in caplog.messages
+            assert "Order created" not in caplog.messages
             with observer.begin() as connection:
                 assert connection.scalar(select(func.count()).select_from(orders)) == 0
                 assert connection.scalar(select(func.count()).select_from(outbox)) == 0
                 connection.exec_driver_sql(remove_failure)
-            assert client.post("/orders", json=ORDER_DATA).status_code == 201
+            response = client.post("/orders", json=ORDER_DATA)
+            assert response.status_code == 201
+            (committed,) = [
+                record
+                for record in caplog.records
+                if record.message == "Order transaction committed"
+            ]
+            assert vars(committed)["order_id"] == response.json()["order_id"]
+            assert (
+                vars(committed)["correlation_id"] == response.json()["correlation_id"]
+            )
             with observer.connect() as connection:
                 assert connection.scalar(select(func.count()).select_from(orders)) == 1
                 assert connection.scalar(select(func.count()).select_from(outbox)) == 1

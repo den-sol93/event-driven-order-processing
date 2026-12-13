@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
+from time import perf_counter
 from typing import cast
 
 from aiokafka import AIOKafkaConsumer, ConsumerRebalanceListener, TopicPartition
@@ -129,6 +130,8 @@ class EventConsumer:
             self._block(record, partition, "invalid event key", event)
             return
 
+        context = self._context(record, event)
+        logger.debug("Kafka event received", extra=context)
         try:
             await self.process(event)
         except BlockPartition as error:
@@ -138,21 +141,31 @@ class EventConsumer:
         except SQLAlchemyError:
             logger.warning(
                 "Event transaction failed",
-                extra=self._context(record, event),
+                extra=context,
                 exc_info=True,
             )
             raise
         try:
             self.assignment.require(partition, epoch)
-            await self._commit(partition, record.offset + 1)
+            committed_offset = record.offset + 1
+            started = perf_counter()
+            await self._commit(partition, committed_offset)
             self.assignment.require(partition, epoch)
         except KafkaError, TimeoutError, OwnershipLost:
             logger.warning(
                 "Event committed without a confirmed Kafka offset",
-                extra=self._context(record, event),
+                extra=context,
                 exc_info=True,
             )
             raise
+        logger.debug(
+            "Kafka offset committed",
+            extra={
+                **context,
+                "committed_offset": committed_offset,
+                "duration_ms": round((perf_counter() - started) * 1000, 3),
+            },
+        )
 
     def _block(
         self,

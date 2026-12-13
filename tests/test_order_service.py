@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from event_contracts.codec import ORDERS_TOPIC, decode_event
 from event_contracts.schemas import OrderCreated
 from order_service import http, main
+from service_runtime.http import JsonLogFormatter
 
 DB_URL = URL.create("postgresql+psycopg")
 ORDER_REQUEST = {"amount_minor": 1250, "currency": "RUB"}
@@ -86,6 +87,42 @@ def test_create_and_get_orders(
     engine.dispose.assert_awaited_once()
 
 
+def test_order_debug_log_describes_the_committed_transaction(
+    database: tuple[MagicMock, AsyncMock, MagicMock], caplog: pytest.LogCaptureFixture
+) -> None:
+    _, _, begin = database
+
+    def finish_commit(*_: object) -> None:
+        assert caplog.messages[-1] == "Order transaction started"
+        assert "Order transaction committed" not in caplog.messages
+
+    begin.return_value.__aexit__.side_effect = finish_commit
+    with (
+        TestClient(http.create_app(DB_URL)) as client,
+        caplog.at_level(logging.DEBUG, logger="order_service"),
+    ):
+        response = client.post(
+            "/orders",
+            json=ORDER_REQUEST,
+            headers={"Authorization": "Bearer secret-token"},
+        )
+    assert response.status_code == 201
+    received, started, committed, _ = caplog.records
+    assert received.message == "Create order HTTP request received"
+    assert committed.message == "Order transaction committed"
+    for field in ("order_id", "correlation_id"):
+        assert vars(started)[field] == vars(committed)[field] == response.json()[field]
+    assert UUID(vars(started)["event_id"]) == UUID(vars(committed)["event_id"])
+    assert vars(committed)["duration_ms"] >= 0
+    formatter = JsonLogFormatter("order-service")
+    for record in caplog.records:
+        line = formatter.format(record)
+        assert all(
+            sensitive not in line
+            for sensitive in ("secret-token", "amount_minor", "RUB", "payload")
+        )
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -129,17 +166,29 @@ def test_invalid_uuid(
     begin.assert_not_called()
 
 
+@pytest.mark.parametrize("fail_during_commit", [False, True])
 def test_commit_error(
-    database: tuple[MagicMock, AsyncMock, MagicMock], caplog: pytest.LogCaptureFixture
+    database: tuple[MagicMock, AsyncMock, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+    fail_during_commit: bool,
 ) -> None:
     _, execute, begin = database
-    begin.return_value.__aexit__.side_effect = RuntimeError("commit failed")
+    error = RuntimeError("transaction failed")
+    if fail_during_commit:
+        begin.return_value.__aexit__.side_effect = error
+    else:
+        execute.side_effect = [None, error]
     with (
         TestClient(http.create_app(DB_URL), raise_server_exceptions=False) as client,
-        caplog.at_level(logging.INFO),
+        caplog.at_level(logging.DEBUG, logger="order_service"),
     ):
         assert client.post("/orders", json=ORDER_REQUEST).status_code == 500
     assert execute.await_count == 2
+    assert begin.return_value.__aexit__.await_args.args[1] is (
+        None if fail_during_commit else error
+    )
+    assert "Order transaction started" in caplog.messages
+    assert "Order transaction committed" not in caplog.messages
     assert "Order created" not in caplog.messages
 
 

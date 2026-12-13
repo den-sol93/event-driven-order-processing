@@ -15,15 +15,55 @@ from uvicorn import Config, Server
 from service_runtime import http, lifecycle
 
 
-def test_logging_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("level", "expected"),
+    [
+        (None, logging.INFO),
+        (" DEBUG ", logging.DEBUG),
+        ("INFO", logging.INFO),
+        ("warning", logging.WARNING),
+        ("ERROR", logging.ERROR),
+        ("CRITICAL", logging.CRITICAL),
+    ],
+)
+def test_logging_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    level: str | None,
+    expected: int,
+) -> None:
+    if level is None:
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("LOG_LEVEL", level)
+    for name in http.APPLICATION_LOGGERS:
+        caplog.set_level(logging.getLogger(name).level, logger=name)
     basic_config = MagicMock()
     monkeypatch.setattr(logging, "basicConfig", basic_config)
     http.configure_logging("order-service")
     settings = basic_config.call_args.kwargs
     assert settings["level"] == logging.INFO and settings["force"]
+    caplog.set_level(settings["level"])
+    caplog.handler.setLevel(logging.DEBUG)
+    for name in http.APPLICATION_LOGGERS:
+        logger = logging.getLogger(f"{name}.module")
+        assert logger.getEffectiveLevel() == expected
+        logger.debug("Application diagnostics")
+    logging.getLogger("aiokafka").debug("Dependency diagnostics")
+    assert caplog.messages == (
+        ["Application diagnostics"] * len(http.APPLICATION_LOGGERS)
+        if expected == logging.DEBUG
+        else []
+    )
     (handler,) = settings["handlers"]
     record = logging.LogRecord(
-        "orders", logging.INFO, "", 0, "Committed %s", ("order",), None
+        "order_service.application",
+        logging.INFO,
+        "",
+        0,
+        "Committed %s",
+        ("order",),
+        None,
     )
     bare = json.loads(handler.format(record))
     assert datetime.fromisoformat(bare.pop("time")).utcoffset() is not None
@@ -47,8 +87,38 @@ def test_logging_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     assert enriched["offset"] == 9
 
 
+@pytest.mark.parametrize("level", ["TRACE", "", "postgresql://orders:secret@localhost"])
+def test_invalid_log_level(monkeypatch: pytest.MonkeyPatch, level: str) -> None:
+    monkeypatch.setenv("LOG_LEVEL", level)
+    with pytest.raises(ValueError, match="LOG_LEVEL должен быть одним из") as error:
+        http.configure_logging("order-service")
+    if level:
+        assert level not in str(error.value)
+
+
+@pytest.mark.parametrize("name", ["aiokafka", "uvicorn.error"])
+def test_dependency_log_omits_raw_text(name: str) -> None:
+    record = logging.LogRecord(
+        name, logging.ERROR, "", 0, "postgresql://orders:secret@localhost", (), None
+    )
+    vars(record).update(reason="private token")
+    result = http.JsonLogFormatter("order-service").format(record)
+    assert "secret" not in result and "private token" not in result
+    assert json.loads(result)["action"] == name
+
+
+def test_uvicorn_shutdown_action_is_preserved() -> None:
+    record = logging.LogRecord(
+        "uvicorn.error", logging.INFO, "", 0, "Application shutdown complete.", (), None
+    )
+    result = http.JsonLogFormatter("order-service").format(record)
+    assert json.loads(result)["action"] == "Application shutdown complete."
+
+
 def test_exception_log_contains_trace_and_identifiers_without_exception_text() -> None:
-    record = logging.LogRecord("orders", logging.ERROR, "", 0, "Failed", (), None)
+    record = logging.LogRecord(
+        "order_service.application", logging.ERROR, "", 0, "Failed", (), None
+    )
     vars(record).update(order_id="order", event_id="event", correlation_id="trace")
     try:
         raise ValueError("private payload")
