@@ -1,12 +1,15 @@
 """Чтение паролей PostgreSQL и инициализация локальных файлов секретов."""
 
+import os
 from pathlib import Path
 from secrets import token_urlsafe
+from typing import Callable
 
 SECRET_FILES = {
     "ORDERS_DB_SECRET_FILE": "orders-db-password",
     "PAYMENTS_DB_SECRET_FILE": "payments-db-password",
 }
+_effective_uid: Callable[[], int | None] = getattr(os, "geteuid", lambda: None)
 
 
 class SecretError(ValueError):
@@ -31,13 +34,25 @@ def read_secret(path: Path) -> str:
     return password
 
 
+def _check_directory(info: os.stat_result) -> None:
+    uid = _effective_uid()
+    if uid is not None and (info.st_uid != uid or info.st_mode & 0o077):
+        raise SecretError(
+            "каталог секретов должен принадлежать текущему пользователю "
+            "и быть закрыт для группы и остальных (например, режим 0700)"
+        )
+
+
 def initialize_secrets(directory: Path) -> dict[str, str]:
     directory = directory.resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_directory(directory.stat())
     paths = {name: directory / filename for name, filename in SECRET_FILES.items()}
     existing = set()
     missing = []
     for path in paths.values():
+        if path.is_symlink():
+            raise SecretError(f"{path.name} — символические ссылки запрещены")
         try:
             password = read_secret(path)
         except SecretMissing:
@@ -55,7 +70,7 @@ def initialize_secrets(directory: Path) -> dict[str, str]:
             password = token_urlsafe(32)
         with path.open("x", encoding="utf-8", newline="\n") as file:
             file.write(password)
-        # Родительский каталог закрыт на хосте, примонтированный файл доступен UID сервиса.
-        path.chmod(0o644)
+            # Каталог закрыт на хосте, примонтированный файл доступен UID сервиса.
+            os.fchmod(file.fileno(), 0o644)
         existing.add(password)
     return {name: str(path) for name, path in paths.items()}

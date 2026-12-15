@@ -1,6 +1,8 @@
 """Проверки конфигурации PostgreSQL и безопасной инициализации секретов."""
 
 import logging
+import os
+import stat
 import sys
 from pathlib import Path
 from secrets import token_urlsafe
@@ -26,6 +28,65 @@ def test_initialize_secrets_creates_two_distinct_files(tmp_path: Path) -> None:
         secrets.read_secret(Path(path)) == passwords[name]
         for name, path in paths.items()
     )
+    if os.name == "posix":
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert all(
+            stat.S_IMODE(Path(path).stat().st_mode) == 0o644 for path in paths.values()
+        )
+
+
+def test_initialize_rejects_public_directory_before_creating_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "existing"
+    directory.mkdir()
+    if os.name == "posix":
+        directory.chmod(0o755)
+    original = directory.stat()
+    # Windows сообщает POSIX-биты через stat, но не предоставляет geteuid.
+    monkeypatch.setattr(secrets, "_effective_uid", lambda: original.st_uid)
+    with pytest.raises(secrets.SecretError, match="каталог секретов.*0700"):
+        secrets.initialize_secrets(directory)
+    assert directory.stat().st_mode == original.st_mode
+    assert list(directory.iterdir()) == []
+
+
+def test_initialize_rejects_directory_owned_by_another_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(secrets, "_effective_uid", lambda: tmp_path.stat().st_uid + 1)
+    with pytest.raises(secrets.SecretError, match="принадлежать текущему пользователю"):
+        secrets.initialize_secrets(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("target_exists", [True, False])
+def test_initialize_rejects_file_symlink_before_creating_any_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_exists: bool
+) -> None:
+    directory = tmp_path / "secrets"
+    directory.mkdir(mode=0o700)
+    target = tmp_path / "target"
+    if target_exists:
+        target.write_bytes(b"test-fixture")
+    link = directory / "payments-db-password"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # Windows может запрещать создание ссылок текущей учётной записи.
+        original_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path, "is_symlink", lambda path: path == link or original_is_symlink(path)
+        )
+    with pytest.raises(secrets.SecretError, match="символические ссылки запрещены"):
+        secrets.initialize_secrets(directory)
+    assert not (directory / "orders-db-password").exists()
+    if target_exists:
+        assert target.read_bytes() == b"test-fixture"
+    else:
+        assert not target.exists()
 
 
 def test_initialize_preserves_existing_secret_and_retries_collision(
