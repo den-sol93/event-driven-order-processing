@@ -176,6 +176,17 @@ def test_compose_secrets_stay_out_of_logs_and_survive_restart(
         wait_until(lambda: terminal(orders_api, order_id), "оплата обработана")
         expected = orders_api.get(f"/orders/{order_id}").json()
 
+    before_restart = run_compose(stack, "logs", "--no-color", "--no-log-prefix")
+    assert_secrets_hidden(
+        before_restart.stdout + before_restart.stderr,
+        passwords,
+        "журналы до перезапуска",
+    )
+    order_logs = logs(stack, "order-service")
+    assert {"INFO", "DEBUG"} <= {
+        entry["level"] for entry in order_logs if entry["order_id"] == str(order_id)
+    }
+
     wrong_file = stand_secret(stack, "orders").with_name("wrong-password")
     wrong_password = token_urlsafe(32)
     wrong_file.write_text(wrong_password, encoding="utf-8")
@@ -210,14 +221,12 @@ def test_compose_secrets_stay_out_of_logs_and_survive_restart(
         assert response.json() == expected
         assert_secrets_hidden(response.text, passwords, "ответ HTTP после перезапуска")
 
-    all_logs = run_compose(stack, "logs", "--no-color", "--no-log-prefix")
+    after_restart = run_compose(stack, "logs", "--no-color", "--no-log-prefix")
     assert_secrets_hidden(
-        all_logs.stdout + all_logs.stderr, passwords, "журналы Compose"
+        after_restart.stdout + after_restart.stderr,
+        passwords,
+        "журналы после перезапуска",
     )
-    order_logs = logs(stack, "order-service")
-    assert {"INFO", "DEBUG"} <= {
-        entry["level"] for entry in order_logs if entry["order_id"] == str(order_id)
-    }
 
 
 @pytest.mark.parametrize(
