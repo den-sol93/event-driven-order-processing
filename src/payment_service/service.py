@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, status
-from sqlalchemy import URL, make_url, select
+from sqlalchemy import URL, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from kafka_consumer.consumer import ConsumerReadiness
@@ -15,6 +15,7 @@ from payment_service.application import PaymentService
 from payment_service.consumer import PAYMENT_GROUP, run_consumer
 from payment_service.persistence import create_database, outbox
 from payment_service.repository import postgres_transactions
+from service_runtime.database import database_url
 from service_runtime.http import health, serve
 from service_runtime.lifecycle import Lifecycle, Worker
 
@@ -73,7 +74,7 @@ def create_app(database_url: URL, bootstrap_servers: str) -> FastAPI:
 
 def main() -> None:
     app = create_app(
-        make_url(os.environ["PAYMENTS_DATABASE_URL"]),
+        database_url("payments"),
         os.environ["KAFKA_BOOTSTRAP_SERVERS"],
     )
     serve(app, "payment-service", os.environ.get("SERVICE_HOST", "127.0.0.1"), 8001)

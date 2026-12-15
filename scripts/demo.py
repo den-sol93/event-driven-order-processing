@@ -5,12 +5,16 @@ import json
 import os
 import subprocess
 import webbrowser
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Any, cast
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
+
+from service_runtime.secrets import initialize_secrets
 
 TOPIC = "orders.events.v1"
 GROUP = "payment-service.v1"
@@ -308,7 +312,14 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
         )
 
     def run(self) -> None:
-        try:
+        with (
+            TemporaryDirectory(prefix="order-demo-secrets-") as directory,
+            ExitStack() as cleanup,
+        ):
+            self.settings.update(initialize_secrets(Path(directory)))
+            cleanup.callback(
+                self.compose, "down", "--volumes", "--rmi", "local", timeout=90
+            )
             if self.interactive:
                 print(
                     f"Запускаем изолированный стенд {self.project} с LOG_LEVEL=DEBUG."
@@ -414,8 +425,6 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             self.pause(
                 "Обработка завершена. Стенд демо будет удалён после продолжения."
             )
-        finally:
-            self.compose("down", "--volumes", "--rmi", "local", timeout=90)
 
 
 if __name__ == "__main__":

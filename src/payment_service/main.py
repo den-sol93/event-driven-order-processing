@@ -3,10 +3,11 @@
 import asyncio
 import os
 
-from sqlalchemy import URL, make_url
+from sqlalchemy import URL
 
 from outbox_publisher.runtime import run_publisher
 from payment_service.persistence import create_database, outbox
+from service_runtime.database import database_url
 from service_runtime.http import configure_logging
 
 
@@ -22,7 +23,7 @@ def main() -> None:
     configure_logging("payment-service")
     asyncio.run(
         publish_payments(
-            make_url(os.environ["PAYMENTS_DATABASE_URL"]),
+            database_url("payments"),
             os.environ["KAFKA_BOOTSTRAP_SERVERS"],
         ),
         loop_factory=asyncio.SelectorEventLoop,
