@@ -108,6 +108,7 @@ jobs:
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           unset GHCR_TOKEN
-          digest=$(python3 scripts/publish_release.py "$LOCAL_IMAGE" "$IMAGE_ID" "$IMAGE" "$VERSION" "$REVISION")
+          digest=$(python3 scripts/publish_release.py "$LOCAL_IMAGE" "$IMAGE_ID" \
+            "$RUNNER_TEMP/verified-image.tar.gz" "$IMAGE" "$VERSION" "$REVISION")
           printf '### Образ GHCR\n\n- Версия `%s:%s`\n- Коммит `%s:sha-%s`\n- Digest `%s@%s`\n' \
             "$IMAGE" "$VERSION" "$IMAGE" "$REVISION" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

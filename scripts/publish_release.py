@@ -1,11 +1,27 @@
 """Опубликовать проверенный образ, сохранив содержимое существующих тегов."""
 
+import hashlib
 import json
 import re
 import subprocess
 import sys
+import tarfile
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def archived_config(archive_path: str) -> str:
+    with tarfile.open(archive_path, "r:*") as archive:
+        manifest_file = archive.extractfile("manifest.json")
+        if manifest_file is None:
+            raise SystemExit("В архиве отсутствует манифест образа")
+        manifest = json.load(manifest_file)
+        if len(manifest) != 1:
+            raise SystemExit("Архив должен содержать один образ")
+        config = archive.extractfile(manifest[0]["Config"])
+        if config is None:
+            raise SystemExit("В архиве отсутствует конфигурация образа")
+        return "sha256:" + hashlib.sha256(config.read()).hexdigest()
 
 
 def registry_config(reference: str) -> str | None:
@@ -27,13 +43,20 @@ def registry_config(reference: str) -> str | None:
 
 
 def publish_release(
-    local_image: str, expected_id: str, repository: str, version: str, revision: str
+    local_image: str,
+    expected_id: str,
+    archive_path: str,
+    repository: str,
+    version: str,
+    revision: str,
 ) -> str:
     image_id = subprocess.check_output(
         ["docker", "image", "inspect", "--format", "{{.Id}}", local_image], text=True
     ).strip()
     if not DIGEST.fullmatch(expected_id) or image_id != expected_id:
         raise SystemExit("Загруженный образ отличается от проверенного")
+    # Docker с хранилищем containerd может возвращать digest манифеста в поле Id.
+    config_id = archived_config(archive_path)
 
     references = (f"{repository}:{version}", f"{repository}:sha-{revision}")
     missing: list[str] = []
@@ -41,16 +64,16 @@ def publish_release(
         config = registry_config(reference)
         if config is None:
             missing.append(reference)
-        elif config != image_id:
+        elif config != config_id:
             raise SystemExit(f"Тег {reference} уже занят другим образом")
 
     for reference in missing:
-        subprocess.run(["docker", "tag", image_id, reference], check=True)
+        subprocess.run(["docker", "tag", local_image, reference], check=True)
         subprocess.run(["docker", "push", reference], stdout=sys.stderr, check=True)
 
     digests = set()
     for reference in references:
-        if registry_config(reference) != image_id:
+        if registry_config(reference) != config_id:
             raise SystemExit(f"Тег {reference} не указывает на проверенный образ")
         digest = subprocess.check_output(
             [
