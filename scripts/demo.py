@@ -57,9 +57,11 @@ def request(
 
 
 class Demo:
-    def __init__(self, *, interactive: bool = False) -> None:
+    def __init__(self, *, interactive: bool = False, image: str | None = None) -> None:
         self.project = f"mvp120-demo-{uuid4().hex[:12]}"
         self.interactive = interactive
+        self.image = image
+        self.compose_files = ["--file", "compose.yaml", "--file", "compose.demo.yaml"]
         self.api = ""
         # Значения примера перекрывают настройки вызывающей оболочки только для Compose.
         self.settings = os.environ.copy()
@@ -69,6 +71,9 @@ class Demo:
                 self.settings[name] = value
         if interactive:
             self.settings["LOG_LEVEL"] = "DEBUG"
+        if image is not None:
+            self.settings["ORDER_PROCESSING_IMAGE"] = image
+            self.compose_files.extend(("--file", "compose.image.yaml"))
 
     def pause(self, explanation: str) -> None:
         if self.interactive:
@@ -144,10 +149,7 @@ class Demo:
         command = [
             "docker",
             "compose",
-            "--file",
-            "compose.yaml",
-            "--file",
-            "compose.demo.yaml",
+            *self.compose_files,
             "--env-file",
             ".env.example",
             "--project-name",
@@ -317,15 +319,34 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             ExitStack() as cleanup,
         ):
             self.settings.update(initialize_secrets(Path(directory)))
+            cleanup_flags = ("--rmi", "local") if self.image is None else ()
             cleanup.callback(
-                self.compose, "down", "--volumes", "--rmi", "local", timeout=90
+                self.compose, "down", "--volumes", *cleanup_flags, timeout=90
             )
             if self.interactive:
                 print(
                     f"Запускаем изолированный стенд {self.project} с LOG_LEVEL=DEBUG."
                 )
+            startup_flags: tuple[str, ...] = ("--build",)
+            if self.image is not None:
+                self.compose(
+                    "pull",
+                    "--policy",
+                    "missing",
+                    "orders-db",
+                    "payments-db",
+                    "kafka",
+                    timeout=300,
+                )
+                startup_flags = ("--no-build", "--pull", "never")
             self.compose(
-                "up", "--build", "-d", "--wait", "--wait-timeout", "60", timeout=600
+                "up",
+                *startup_flags,
+                "-d",
+                "--wait",
+                "--wait-timeout",
+                "60",
+                timeout=600,
             )
             self.api = f"http://{self.compose('port', 'order-service', '8000')}"
             order_container = self.compose("ps", "-q", "order-service")
@@ -434,7 +455,9 @@ if __name__ == "__main__":
         action="store_true",
         help="показать этапы с паузами и DEBUG-логами",
     )
+    parser.add_argument("--image", help="использовать локально доступный готовый образ")
+    args = parser.parse_args()
     try:
-        Demo(interactive=parser.parse_args().interactive).run()
+        Demo(interactive=args.interactive, image=args.image).run()
     except KeyboardInterrupt:
         raise SystemExit(130) from None

@@ -4,6 +4,12 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
+    inputs:
+      revision:
+        description: SHA проверяемого релизного коммита
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -15,8 +21,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
@@ -25,6 +32,18 @@ jobs:
       - run: uv sync --locked
       - run: uv lock --check
       - run: uv run --no-sync --offline --no-python-downloads python scripts/verify.py
+      - name: Проверить переопределения на Docker Compose 2.39.4
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          compose="$RUNNER_TEMP/compose-2.39.4"
+          curl --fail --silent --show-error --location \
+            https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-x86_64 \
+            --output "$compose"
+          printf '%s  %s\n' 7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4 "$compose" | sha256sum --check
+          chmod +x "$compose"
+          COMPOSE_CONFIG_EXECUTABLE="$compose" uv run --no-sync --offline --no-python-downloads \
+            python -m pytest -q integration_tests/test_compose_config.py
       - name: Демо восстановления Kafka
         if: runner.os == 'Linux'
         run: uv run --no-sync --offline --no-python-downloads python scripts/demo.py

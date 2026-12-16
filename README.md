@@ -221,3 +221,61 @@ uv run --no-sync --offline --no-python-downloads python -m pytest -q integration
 ```
 
 Для интеграционных тестов нужны Docker Engine с Linux-контейнерами и Docker Compose. GitHub Actions выполняет базовые проверки на Windows и Ubuntu, а интеграции и демо на Ubuntu.
+
+## Выпуск образа в GHCR
+
+CI запускает проверки при открытии и обновлении PR и при push в `main`. CD запускается при push релизного тега
+`vMAJOR.MINOR.PATCH`. Он проверяет формат версии и наличие коммита в истории `origin/main`, затем выполняет тот же
+набор проверок для полного SHA релиза.
+
+После проверок CD собирает один образ Linux/amd64 из общего Dockerfile. Демо с остановкой и запуском Kafka проверяет
+этот образ в роли обоих сервисов и обеих миграций. Задача публикации загружает проверенный образ из артефакта, сверяет
+его ID и публикует его в `ghcr.io/den-sol93/event-driven-order-processing`. Образ получает теги `1.2.3` и
+`sha-<полный SHA>` для Git-тега `v1.2.3`. OCI-метки указывают репозиторий, коммит, версию и описание. Итоговый
+digest указан в **Summary** прогона GitHub Actions.
+
+Публикации выполняются последовательно. CD создаёт тег после подтверждения GHCR, что манифест или пакет отсутствует.
+Ошибка доступа останавливает публикацию. При наличии тега с другим образом CD завершает работу до отправки тегов.
+При повторном запуске уже опубликованный тег проверяется и сохраняется. После публикации отдельный runner сверяет
+обе ссылки с итоговым digest, проверяет анонимный доступ и запускает скачанный образ по digest без сборки.
+Поскольку версия входит в метаданные образа,
+для следующего релиза используйте новый коммит в `main`. Отправляйте один релизный тег за раз и дождитесь завершения CD.
+
+### Создание релиза
+
+Выберите коммит из `main` после успешного CI. Ниже показан выпуск текущего коммита `main` с примером версии.
+
+```text
+git switch main
+git pull --ff-only origin main
+git tag -a v1.2.3 -m "Релиз v1.2.3"
+git push origin refs/tags/v1.2.3
+```
+
+Для публикации задача GitHub Actions использует встроенный `GITHUB_TOKEN` с правом `packages: write`. Если пакет уже
+существует, в его **Package settings** проверьте связь с репозиторием и права этого репозитория в **Manage Actions
+access**. После публикации доступность образа настраивается в **Package settings → Change visibility**. Публичный
+пакет можно скачать анонимно. Для закрытого пакета нужна аутентифицированная сессия с правом чтения.
+[Настройки доступа GitHub Packages](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+
+### Запуск из опубликованного образа
+
+В checkout, соответствующем релизу, подготовьте файлы паролей и укажите ссылку на образ. Пример для PowerShell.
+
+```powershell
+uv run scripts/init_secrets.py
+$env:ORDER_PROCESSING_IMAGE = 'ghcr.io/den-sol93/event-driven-order-processing:1.2.3'
+docker compose -f compose.yaml -f compose.image.yaml pull
+docker compose -f compose.yaml -f compose.image.yaml up --no-build -d --wait
+docker buildx imagetools inspect $env:ORDER_PROCESSING_IMAGE
+docker image inspect --format '{{json .Config.Labels}}' $env:ORDER_PROCESSING_IMAGE
+```
+
+Сверьте digest из `imagetools inspect` с **Summary**, а метки `org.opencontainers.image.version` и
+`org.opencontainers.image.revision` с версией и SHA релиза. Для запуска по точному digest укажите значение
+`ghcr.io/den-sol93/event-driven-order-processing@sha256:<digest>` в `ORDER_PROCESSING_IMAGE`.
+
+Для возврата к предыдущему выпуску укажите его тег или digest и повторите `pull` и `up --no-build` с тем же
+именем проекта Compose. Используйте тот же набор файлов секретов и проверьте совместимость схем PostgreSQL
+с выбранным выпуском. Compose сохраняет именованные тома. Для локальной сборки используйте
+`docker compose up --build -d --wait` с основным файлом Compose.
