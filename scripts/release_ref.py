@@ -12,6 +12,8 @@ VERSION_TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9
 def main(tag: str, event_sha: str) -> None:
     if not VERSION_TAG.fullmatch(tag) or len(tag.removeprefix("v")) > 128:
         raise SystemExit("Ожидается релизный тег формата vMAJOR.MINOR.PATCH")
+    if not re.fullmatch(r"[0-9a-f]{40}", event_sha):
+        raise SystemExit("Ожидается полный SHA события релиза")
     revision = subprocess.check_output(
         ["git", "rev-parse", "--verify", f"{event_sha}^{{commit}}"], text=True
     ).strip()

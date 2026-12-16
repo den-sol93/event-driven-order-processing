@@ -1,14 +1,17 @@
 # Общий образ для всех сервисов обработки заказов и платежей.
 x-image: &prebuilt
   image: "${ORDER_PROCESSING_IMAGE:?Задайте ORDER_PROCESSING_IMAGE}"
-  build: !reset null
 
 services:
   order-service:
     <<: *prebuilt
+    build: !reset null
   payment-service:
     <<: *prebuilt
+    build: !reset null
   order-migrate:
     <<: *prebuilt
+    build: !reset null
   payment-migrate:
     <<: *prebuilt
+    build: !reset null

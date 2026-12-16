@@ -1,13 +1,21 @@
 """Опубликовать проверенный образ, сохранив содержимое существующих тегов."""
 
+import base64
 import hashlib
+import http.client
 import json
+import os
 import re
 import subprocess
 import sys
 import tarfile
+from urllib.parse import quote, urlencode
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+MANIFEST_TYPES = (
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+)
 
 
 def archived_config(archive_path: str) -> str:
@@ -24,22 +32,66 @@ def archived_config(archive_path: str) -> str:
         return "sha256:" + hashlib.sha256(config.read()).hexdigest()
 
 
-def registry_config(reference: str) -> str | None:
-    result = subprocess.run(
-        ["docker", "buildx", "imagetools", "inspect", "--raw", reference],
-        capture_output=True,
-        text=True,
-        check=False,
+def ghcr_get(path: str, authorization: str) -> tuple[int, str | None, bytes]:
+    connection = http.client.HTTPSConnection("ghcr.io", timeout=30)
+    try:
+        connection.request(
+            "GET",
+            path,
+            headers={
+                "Authorization": authorization,
+                "Accept": ", ".join(MANIFEST_TYPES),
+            },
+        )
+        response = connection.getresponse()
+        return (
+            response.status,
+            response.getheader("Docker-Content-Digest"),
+            response.read(),
+        )
+    except OSError, http.client.HTTPException:
+        raise SystemExit("Не удалось получить ответ от GHCR") from None
+    finally:
+        connection.close()
+
+
+def registry_token(package: str, actor: str, credential: str) -> str:
+    basic = base64.b64encode(f"{actor}:{credential}".encode()).decode("ascii")
+    # При первой публикации запрашиваем область записи, доступ на чтение
+    # несуществующего пакета сам по себе GHCR может отклонить.
+    query = urlencode(
+        {"service": "ghcr.io", "scope": f"repository:{package}:pull,push"}
     )
-    if result.returncode:
-        error = result.stderr.strip()
-        if error.endswith((f"{reference}: not found", ": manifest unknown")):
+    status, _, body = ghcr_get(f"/token?{query}", f"Basic {basic}")
+    if status != 200:
+        raise SystemExit(f"GHCR не выдал токен доступа к пакету (HTTP {status})")
+    token = json.loads(body).get("token")
+    if not isinstance(token, str) or not token:
+        raise SystemExit("GHCR вернул ответ без токена доступа")
+    return token
+
+
+def registry_manifest(package: str, tag: str, token: str) -> tuple[str, str] | None:
+    reference = f"ghcr.io/{package}:{tag}"
+    status, digest, body = ghcr_get(
+        f"/v2/{quote(package, safe='/')}/manifests/{quote(tag, safe='')}",
+        f"Bearer {token}",
+    )
+    if status == 404:
+        try:
+            codes = {entry["code"] for entry in json.loads(body)["errors"]}
+        except ValueError, KeyError, TypeError:
+            codes = set()
+        if codes and codes <= {"MANIFEST_UNKNOWN", "NAME_UNKNOWN"}:
             return None
-        raise SystemExit(f"Не удалось проверить существование тега {reference}")
-    config = json.loads(result.stdout).get("config", {}).get("digest")
+    if status != 200:
+        raise SystemExit(f"Не удалось прочитать манифест {reference} (HTTP {status})")
+    config = json.loads(body).get("config", {}).get("digest")
     if not isinstance(config, str) or not DIGEST.fullmatch(config):
         raise SystemExit(f"Тег {reference} не содержит конфигурацию одиночного образа")
-    return config
+    if digest is None or digest != "sha256:" + hashlib.sha256(body).hexdigest():
+        raise SystemExit(f"GHCR вернул неверный digest манифеста {reference}")
+    return config, digest
 
 
 def publish_release(
@@ -58,38 +110,41 @@ def publish_release(
     # Docker с хранилищем containerd может возвращать digest манифеста в поле Id.
     config_id = archived_config(archive_path)
 
-    references = (f"{repository}:{version}", f"{repository}:sha-{revision}")
+    if not repository.startswith("ghcr.io/"):
+        raise SystemExit("Ожидается имя пакета GHCR")
+    package = repository.removeprefix("ghcr.io/")
+    actor = os.environ["GITHUB_ACTOR"]
+    credential = os.environ.pop("GHCR_TOKEN")
+    token = registry_token(package, actor, credential)
+    tags = (version, f"sha-{revision}")
     missing: list[str] = []
-    for reference in references:
-        config = registry_config(reference)
-        if config is None:
-            missing.append(reference)
-        elif config != config_id:
-            raise SystemExit(f"Тег {reference} уже занят другим образом")
+    for tag in tags:
+        manifest = registry_manifest(package, tag, token)
+        if manifest is None:
+            missing.append(tag)
+        elif manifest[0] != config_id:
+            raise SystemExit(f"Тег {repository}:{tag} уже занят другим образом")
 
-    for reference in missing:
+    for tag in missing:
+        reference = f"{repository}:{tag}"
         subprocess.run(["docker", "tag", local_image, reference], check=True)
-        subprocess.run(["docker", "push", reference], stdout=sys.stderr, check=True)
+        result = subprocess.run(
+            ["docker", "push", reference], capture_output=True, check=False
+        )
+        if result.returncode:
+            raise SystemExit(
+                f"GHCR не принял публикацию {reference} (код {result.returncode})"
+            )
 
+    token = registry_token(package, actor, credential) if missing else token
     digests = set()
-    for reference in references:
-        if registry_config(reference) != config_id:
-            raise SystemExit(f"Тег {reference} не указывает на проверенный образ")
-        digest = subprocess.check_output(
-            [
-                "docker",
-                "buildx",
-                "imagetools",
-                "inspect",
-                "--format",
-                "{{.Manifest.Digest}}",
-                reference,
-            ],
-            text=True,
-        ).strip()
-        if not DIGEST.fullmatch(digest):
-            raise SystemExit(f"Не удалось определить digest тега {reference}")
-        digests.add(digest)
+    for tag in tags:
+        manifest = registry_manifest(package, tag, token)
+        if manifest is None or manifest[0] != config_id:
+            raise SystemExit(
+                f"Тег {repository}:{tag} не указывает на проверенный образ"
+            )
+        digests.add(manifest[1])
     if len(digests) != 1:
         raise SystemExit("Версия и SHA указывают на разные манифесты")
     return digests.pop()

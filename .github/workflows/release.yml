@@ -78,6 +78,8 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'den-sol93/event-driven-order-processing'
     needs: [resolve, build]
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -98,17 +100,78 @@ jobs:
           name: verified-image
           path: ${{ runner.temp }}
       - name: Опубликовать проверенный образ
+        id: push
         shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           docker load --input "$RUNNER_TEMP/verified-image.tar.gz"
-          DOCKER_CONFIG=$(mktemp -d)
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/ghcr-push.XXXXXXXX")
+          readonly DOCKER_CONFIG
           export DOCKER_CONFIG
-          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          unset GHCR_TOKEN
           digest=$(python3 scripts/publish_release.py "$LOCAL_IMAGE" "$IMAGE_ID" \
             "$RUNNER_TEMP/verified-image.tar.gz" "$IMAGE" "$VERSION" "$REVISION")
+          unset GHCR_TOKEN
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf '### Образ GHCR\n\n- Версия `%s:%s`\n- Коммит `%s:sha-%s`\n- Digest `%s@%s`\n' \
             "$IMAGE" "$VERSION" "$IMAGE" "$REVISION" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  consume:
+    needs: [resolve, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      REVISION: ${{ needs.resolve.outputs.revision }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: "0.13.10"
+      - run: uv python install
+      - run: uv sync --locked --no-dev
+      - name: Скачать и сверить образ на отдельном runner
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/ghcr-pull.XXXXXXXX")
+          readonly DOCKER_CONFIG
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          ref="$IMAGE:$VERSION"
+          format='{{.Manifest.Digest}}'
+          if anonymous=$(docker buildx imagetools inspect --format "$format" "$ref" 2>&1); then
+            test "$anonymous" = "$DIGEST"
+            printf 'Анонимное чтение манифеста доступно.\n' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$anonymous" =~ (403|401|denied|unauthorized) ]]; then
+            printf 'Анонимное чтение манифеста требует доступа к пакету.\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'Не удалось определить доступность манифеста без авторизации.\n' >&2
+            exit 1
+          fi
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          test "$(docker buildx imagetools inspect --format "$format" "$ref")" = "$DIGEST"
+          test "$(docker buildx imagetools inspect --format "$format" "$IMAGE:sha-$REVISION")" = "$DIGEST"
+          pinned="$IMAGE@$DIGEST"
+          docker pull "$pinned"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' "$pinned")" = "$SOURCE_URL"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$pinned")" = "$REVISION"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$pinned")" = "$VERSION"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.description" }}' "$pinned")" = 'Система обработки заказов и платежей через Kafka'
+          printf 'Обе ссылки, скачивание по digest и четыре OCI-метки проверены.\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Запустить демо из опубликованного образа
+        shell: bash
+        run: |
+          uv run --no-sync --offline --no-python-downloads python scripts/demo.py --image "$IMAGE@$DIGEST"
+          printf 'Readiness, миграции и восстановление Kafka проверены на скачанном образе.\n' >> "$GITHUB_STEP_SUMMARY"
