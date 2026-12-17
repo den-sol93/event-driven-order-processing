@@ -7,6 +7,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Path, status
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import URL
 
@@ -16,6 +17,7 @@ from order_service.payment_results import ApplyPaymentResult
 from order_service.persistence import create_database, outbox
 from order_service.repository import postgres_transactions
 from order_service.result_repository import postgres_result_transactions
+from order_service.validation import ValidationResponse, validation_error
 from outbox_publisher.runtime import run_publisher
 from service_runtime.database import check_database
 from service_runtime.http import database_http_errors, health, require_database_ready
@@ -67,6 +69,7 @@ def create_app(
             await engine.dispose()
 
     app = FastAPI(title="Order Service", lifespan=lifespan)
+    app.exception_handler(RequestValidationError)(validation_error)
     app.state.lifecycle = lifecycle
     app.add_api_route("/health", health, methods=["GET"])
 
@@ -85,7 +88,11 @@ def create_app(
             )
         return {"status": "ready"}
 
-    @app.post("/orders", status_code=status.HTTP_201_CREATED)
+    @app.post(
+        "/orders",
+        status_code=status.HTTP_201_CREATED,
+        responses={422: {"model": ValidationResponse}},
+    )
     async def create_order(request: CreateOrderRequest) -> Order:
         logger.debug("Create order HTTP request received")
         if lifecycle.stopping.is_set():
@@ -96,7 +103,7 @@ def create_app(
         with database_http_errors(DATABASE_UNAVAILABLE):
             return await service.create_order(request.amount_minor, request.currency)
 
-    @app.get("/orders/{order_id}")
+    @app.get("/orders/{order_id}", responses={422: {"model": ValidationResponse}})
     async def get_order(order_id: OrderId) -> Order:
         with database_http_errors(DATABASE_UNAVAILABLE):
             order = await service.get_order(UUID(order_id))

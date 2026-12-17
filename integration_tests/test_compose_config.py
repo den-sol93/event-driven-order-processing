@@ -7,7 +7,14 @@ import subprocess
 import pytest
 from conftest import ROOT
 
-APP_SERVICES = ("order-service", "payment-service", "order-migrate", "payment-migrate")
+APP_SERVICES = (
+    "order-service",
+    "payment-service",
+    "order-migrate",
+    "payment-migrate",
+    "order-provision",
+    "payment-provision",
+)
 READY_IMAGE = "ghcr.io/den-sol93/event-driven-order-processing:compose-test"
 
 

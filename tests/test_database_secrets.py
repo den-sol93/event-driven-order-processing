@@ -16,12 +16,16 @@ from service_runtime.database import database_url
 from service_runtime.http import JsonLogFormatter
 
 
-def test_initialize_secrets_creates_two_distinct_files(tmp_path: Path) -> None:
+def test_initialize_secrets_creates_six_distinct_files(tmp_path: Path) -> None:
     directory = tmp_path / ".secrets"
     paths = secrets.initialize_secrets(directory)
     passwords = {name: secrets.read_secret(Path(path)) for name, path in paths.items()}
-    assert set(paths) == {"ORDERS_DB_SECRET_FILE", "PAYMENTS_DB_SECRET_FILE"}
-    assert len(set(passwords.values())) == 2
+    assert set(paths) == {
+        f"{database}_{role}_SECRET_FILE"
+        for database in ("ORDERS", "PAYMENTS")
+        for role in ("DB", "MIGRATOR", "RUNTIME")
+    }
+    assert len(set(passwords.values())) == 6
     assert all(len(value) >= 32 for value in passwords.values())
     assert secrets.initialize_secrets(directory) == paths
     assert all(
@@ -96,12 +100,16 @@ def test_initialize_preserves_existing_secret_and_retries_collision(
     password = token_urlsafe(32)
     replacement = token_urlsafe(32)
     existing.write_text(password, encoding="utf-8")
-    generator = Mock(side_effect=[password, replacement])
+    generator = Mock(
+        side_effect=[password, replacement, *(token_urlsafe(32) for _ in range(4))]
+    )
     monkeypatch.setattr(secrets, "token_urlsafe", generator)
     paths = secrets.initialize_secrets(tmp_path)
-    assert generator.call_count == 2
+    assert generator.call_count == 6
     assert secrets.read_secret(existing) == password
-    assert secrets.read_secret(Path(paths["PAYMENTS_DB_SECRET_FILE"])) == replacement
+    assert (
+        secrets.read_secret(Path(paths["ORDERS_MIGRATOR_SECRET_FILE"])) == replacement
+    )
 
 
 def test_initialize_rejects_shared_secret(tmp_path: Path) -> None:

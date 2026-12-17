@@ -3,6 +3,12 @@ x-image: &prebuilt
   image: "${ORDER_PROCESSING_IMAGE:?Задайте ORDER_PROCESSING_IMAGE}"
 
 services:
+  order-provision:
+    <<: *prebuilt
+    build: !reset null
+  payment-provision:
+    <<: *prebuilt
+    build: !reset null
   order-service:
     <<: *prebuilt
     build: !reset null

@@ -52,12 +52,12 @@ def compose_secret_files() -> Iterator[Path]:
         yield env_file
 
 
-def stand_secret(stand: DockerCompose, role: str) -> Path:
+def stand_secret(stand: DockerCompose, role: str, purpose: str = "db") -> Path:
     assert stand.env_file is not None
     return (
         Path(stand.env_file[0]).parent
         / ".secrets"
-        / SECRET_FILES[f"{role.upper()}_DB_SECRET_FILE"]
+        / SECRET_FILES[f"{role.upper()}_{purpose.upper()}_SECRET_FILE"]
     )
 
 

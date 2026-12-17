@@ -25,7 +25,7 @@ def main() -> None:
         raise SystemExit(str(error)) from None
     except OSError:
         raise SystemExit("Не удалось создать файлы секретов") from None
-    print("Файлы секретов Orders DB и Payments DB готовы.")
+    print("Файлы секретов ролей Orders DB и Payments DB готовы.")
 
 
 if __name__ == "__main__":
