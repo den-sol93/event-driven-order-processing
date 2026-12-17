@@ -9,8 +9,9 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.errors import AdminShutdown, UniqueViolation
 from sqlalchemy import URL, Result
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from event_contracts.codec import ORDERS_TOPIC, decode_event
@@ -198,12 +199,39 @@ def test_database_loss_and_recovery(
     engine, _, _ = database
     check = engine.connect.return_value.__aenter__.return_value.execute
     with TestClient(http.create_app(DB_URL)) as client:
-        check.side_effect = OperationalError(
-            None, None, OSError("database unavailable")
-        )
+        check.side_effect = OperationalError(None, None, AdminShutdown())
         assert client.get("/ready").status_code == 503
+        check.side_effect = TimeoutError
+        assert client.get("/ready").json() == {"detail": "Orders database unavailable"}
         check.side_effect = None
         assert client.get("/ready").status_code == 200
+
+
+def test_connection_loss_at_commit_does_not_retry_post(
+    database: tuple[MagicMock, AsyncMock, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, execute, begin = database
+    begin.return_value.__aexit__.side_effect = OperationalError(
+        None, None, AdminShutdown("технические подробности подключения")
+    )
+    with TestClient(http.create_app(DB_URL)) as client:
+        response = client.post("/orders", json=ORDER_REQUEST)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Orders database unavailable"}
+        begin.assert_called_once()
+        assert execute.await_count == 2
+        assert "Order transaction committed" not in caplog.messages
+
+
+def test_integrity_error_is_not_an_outage(
+    database: tuple[MagicMock, AsyncMock, MagicMock],
+) -> None:
+    _, execute, _ = database
+    execute.side_effect = IntegrityError(None, None, UniqueViolation())
+    with TestClient(http.create_app(DB_URL), raise_server_exceptions=False) as client:
+        assert client.post("/orders", json=ORDER_REQUEST).status_code == 500
+    execute.assert_awaited_once()
 
 
 def test_shutdown_withdraws_readiness_and_rejects_new_orders(

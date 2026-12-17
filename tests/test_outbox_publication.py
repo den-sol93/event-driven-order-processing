@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -12,8 +13,10 @@ from aiokafka.errors import (
     KafkaTimeoutError,
     MessageSizeTooLargeError,
 )
+from psycopg.errors import AdminShutdown, UndefinedTable
 from sqlalchemy import Result
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from event_contracts.codec import encode_event
 from event_contracts.schemas import OrderCreated, OrderCreatedPayload
@@ -21,6 +24,7 @@ from order_service.persistence import outbox
 from outbox_publisher import kafka, runtime
 from outbox_publisher.application import (
     MessageSender,
+    OutboxDatabaseUnavailable,
     OutboxMessage,
     OutboxPublisher,
     OutboxStore,
@@ -195,6 +199,59 @@ async def test_postgres_store_uses_a_new_transaction_for_each_operation(
     assert all(
         message.lease_token in statement.params.values() for statement in statements[2:]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["claim", "reschedule", "mark_published"])
+@pytest.mark.parametrize("transient", [True, False])
+async def test_outbox_commit_failures_keep_their_recovery_semantics(
+    message: OutboxMessage, operation: str, transient: bool
+) -> None:
+    sessions = MagicMock()
+    transaction = sessions.begin.return_value
+    result = MagicMock(spec=Result)
+    result.mappings.return_value.one_or_none.return_value = None
+    transaction.__aenter__.return_value.execute = AsyncMock(return_value=result)
+    failure = (
+        OperationalError(None, None, AdminShutdown())
+        if transient
+        else ProgrammingError(None, None, UndefinedTable())
+    )
+    transaction.__aexit__.side_effect = failure
+    store = PostgresOutbox(sessions, outbox)
+    callbacks: dict[str, Callable[[], Awaitable[OutboxMessage | bool | None]]] = {
+        "claim": partial(store.claim, 30),
+        "reschedule": partial(store.reschedule, message, 8),
+        "mark_published": partial(store.mark_published, message),
+    }
+    with pytest.raises(OutboxDatabaseUnavailable if transient else ProgrammingError):
+        await callbacks[operation]()
+    sessions.begin.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_outbox_recovers_by_claiming_again_after_ambiguous_finish(
+    message: OutboxMessage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MagicMock(spec=OutboxStore)
+    sender = MagicMock(spec=MessageSender)
+    sender.send.return_value = PublishAck(0, 0)
+    store.claim.side_effect = [message, None]
+    store.mark_published.side_effect = OutboxDatabaseUnavailable
+    stopping = asyncio.Event()
+    backoff = AsyncMock()
+    monkeypatch.setattr("service_runtime.database.wait_or_stop", backoff)
+
+    async def idle(_: float) -> None:
+        stopping.set()
+
+    monkeypatch.setattr("outbox_publisher.application.asyncio.sleep", idle)
+    await OutboxPublisher(store, sender, PublishPolicy()).run(stopping)
+    backoff.assert_awaited_once_with(0.5, stopping)
+    assert store.claim.await_count == 2
+    sender.send.assert_awaited_once()
+    store.mark_published.assert_awaited_once_with(message)
 
 
 @pytest.fixture
@@ -416,14 +473,17 @@ def test_payment_console_closes_database(monkeypatch: pytest.MonkeyPatch) -> Non
     engine, sessions = MagicMock(), MagicMock()
     engine.dispose = AsyncMock()
     database = MagicMock(return_value=(engine, sessions))
+    check = AsyncMock()
     worker = AsyncMock(side_effect=RuntimeError("worker failed"))
     configure_logging = MagicMock()
     monkeypatch.setattr(payment_main, "create_database", database)
+    monkeypatch.setattr(payment_main, "check_database", check)
     monkeypatch.setattr(payment_main, "run_publisher", worker)
     monkeypatch.setattr(payment_main, "configure_logging", configure_logging)
     with pytest.raises(RuntimeError, match="worker failed"):
         payment_main.main()
     assert database.call_args.args[0].database == "payments"
+    check.assert_awaited_once_with(engine)
     configure_logging.assert_called_once_with("payment-service")
     worker.assert_awaited_once_with(sessions, payment_outbox, "broker:9092")
     engine.dispose.assert_awaited_once()

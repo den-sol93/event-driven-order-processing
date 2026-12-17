@@ -486,3 +486,234 @@ def test_compose_one_command_and_sigterm_drains_active_work(
     finally:
         orders_db.dispose()
         payments_db.dispose()
+
+
+def application_identity(stack: DockerCompose) -> dict[str, str]:
+    identities = {}
+    for service in ("order-service", "payment-service"):
+        container = run_compose(stack, "ps", "-q", service).stdout.strip()
+        assert container
+        identities[service] = subprocess.check_output(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                "{{.Id}} {{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}",
+                container,
+            ],
+            text=True,
+            timeout=10,
+        ).strip()
+    return identities
+
+
+def create_order(http: Client) -> UUID:
+    response = http.post("/orders", json=ORDER_BODY)
+    assert response.status_code == 201
+    return UUID(response.json()["order_id"])
+
+
+def order_event(database: Engine, order_id: UUID) -> UUID:
+    with database.connect() as conn:
+        event_id = conn.execute(
+            select(outbox.c.event_id).where(outbox.c.order_id == order_id)
+        ).scalar_one()
+    assert isinstance(event_id, UUID)
+    return event_id
+
+
+def start_database(stack: DockerCompose, service: str) -> None:
+    run_compose(stack, "up", "--no-build", "--wait", "--wait-timeout", "45", service)
+
+
+def payment_offset(stack: DockerCompose, partition: int) -> int | None:
+    result = run_compose(
+        stack,
+        "exec",
+        "-T",
+        "kafka",
+        "/opt/kafka/bin/kafka-consumer-groups.sh",
+        "--bootstrap-server",
+        "kafka:29092",
+        "--describe",
+        "--group",
+        "payment-service.v1",
+        timeout=15,
+    )
+    for row in result.stdout.splitlines():
+        fields = row.split()
+        if fields[:3] == ["payment-service.v1", "orders.events.v1", str(partition)]:
+            return None if fields[3] == "-" else int(fields[3])
+    return None
+
+
+def test_orders_database_returns_without_restarting_apps_with_pending_outbox(
+    application_stack: DockerCompose,
+) -> None:
+    stack = application_stack
+    up(stack)
+    original = application_identity(stack)
+    database = observer(stack, "orders")
+    try:
+        with client(stack, "order-service", 8000) as http:
+            assert http.get("/ready").status_code == 200
+            old_order = create_order(http)
+            wait_until(lambda: terminal(http, old_order), "Первый заказ обработан")
+            old_body = http.get(f"/orders/{old_order}").json()
+
+            run_compose(stack, "stop", "kafka")
+            pending = create_order(http)
+            event = order_event(database, pending)
+            assert not is_published(database, event)
+            run_compose(stack, "stop", "orders-db")
+            wait_until(
+                lambda: http.get("/ready").status_code == 503,
+                "Order Service не отразил потерю PostgreSQL",
+            )
+            assert http.get("/health").json() == {"status": "ok"}
+            for response in (
+                http.get(f"/orders/{old_order}"),
+                http.post("/orders", json=ORDER_BODY),
+            ):
+                assert response.status_code == 503
+                assert response.json() == {"detail": "Orders database unavailable"}
+            assert application_identity(stack) == original
+
+            start_database(stack, "orders-db")
+            database.dispose()
+            database = observer(stack, "orders")
+            wait_until(
+                lambda: http.get("/ready").status_code == 200, "Orders DB не вернулась"
+            )
+            assert http.get(f"/orders/{old_order}").json() == old_body
+            assert order_event(database, pending) == event
+            assert not is_published(database, event)
+            run_compose(
+                stack, "up", "--no-build", "--wait", "--wait-timeout", "45", "kafka"
+            )
+            wait_until(
+                lambda: terminal(http, pending), "Outbox не обработал заказ", seconds=90
+            )
+            wait_until(
+                lambda: is_published(database, event), "Outbox не подтвердил публикацию"
+            )
+            new_order = create_order(http)
+            wait_until(lambda: terminal(http, new_order), "Новый заказ не обработан")
+            assert application_identity(stack) == original
+    finally:
+        database.dispose()
+
+
+def test_payments_database_loss_during_kafka_transaction_replays_without_duplicate(
+    application_stack: DockerCompose,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = application_stack
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    up(stack)
+    original = application_identity(stack)
+    orders_db, payments_db = observer(stack, "orders"), observer(stack, "payments")
+    try:
+        with (
+            client(stack, "order-service", 8000) as http,
+            client(stack, "payment-service", 8001) as pay,
+        ):
+            assert pay.get("/ready").status_code == 200
+            with payments_db.connect() as lock:
+                lock.exec_driver_sql("LOCK TABLE payments IN SHARE MODE")
+                order_id = create_order(http)
+                event_id = order_event(orders_db, order_id)
+                wait_until(
+                    lambda: blocked_insert_pid(payments_db, "payments") is not None,
+                    "Потребитель не начал транзакцию",
+                )
+                received = next(
+                    entry
+                    for entry in logs(stack, "payment-service")
+                    if entry["action"] == "Kafka event received"
+                    and entry["event_id"] == str(event_id)
+                )
+                partition, offset = received["partition"], received["offset"]
+                assert isinstance(partition, int) and isinstance(offset, int)
+                before = payment_offset(stack, partition)
+                assert before is None or before <= offset
+                try:
+                    run_compose(stack, "stop", "payments-db")
+                finally:
+                    lock.invalidate()
+
+            wait_until(
+                lambda: pay.get("/ready").status_code == 503, "Payments DB недоступна"
+            )
+            assert pay.get("/health").json() == {"status": "ok"}
+            assert http.get("/ready").status_code == 200
+            assert http.get(f"/orders/{order_id}").json()["status"] == "pending_payment"
+            assert payment_offset(stack, partition) == before
+            assert application_identity(stack) == original
+
+            start_database(stack, "payments-db")
+            payments_db.dispose()
+            payments_db = observer(stack, "payments")
+            wait_until(
+                lambda: pay.get("/ready").status_code == 200, "Payments DB не вернулась"
+            )
+            wait_until(
+                lambda: terminal(http, order_id), "Kafka не доставила событие повторно"
+            )
+            wait_until(
+                lambda: payment_offset(stack, partition) == offset + 1,
+                "Позиция группы не продвинулась после коммита",
+            )
+            wait_until(
+                lambda: is_published(orders_db, event_id),
+                "Исходная публикация не подтверждена",
+            )
+            with orders_db.begin() as writer:
+                writer.execute(
+                    update(outbox)
+                    .where(outbox.c.event_id == event_id)
+                    .values(published_at=None, next_attempt_at=func.now())
+                )
+            wait_until(
+                lambda: payment_offset(stack, partition) == offset + 2,
+                "Повторная запись не подтверждена после дедупликации",
+            )
+            with payments_db.connect() as conn:
+                for table in (payment_db.payments, payment_db.outbox):
+                    count = conn.scalar(
+                        select(func.count())
+                        .select_from(table)
+                        .where(table.c.order_id == order_id)
+                    )
+                    assert count == 1
+            new_order = create_order(http)
+            wait_until(lambda: terminal(http, new_order), "Новый заказ не обработан")
+            assert application_identity(stack) == original
+    finally:
+        orders_db.dispose()
+        payments_db.dispose()
+
+
+def test_sigterm_interrupts_database_outage_backoff(
+    application_stack: DockerCompose,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = application_stack
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    up(stack, "order-service")
+    run_compose(stack, "stop", "orders-db")
+    wait_until(
+        lambda: any(
+            entry["action"] == "Outbox database unavailable"
+            and entry.get("delay_seconds") == 8
+            for entry in logs(stack, "order-service")
+        ),
+        "Издатель не достиг максимальной задержки",
+        seconds=60,
+    )
+    run_compose(stack, "stop", "order-service", timeout=12)
+    assert_stopped(stack, "order-service")
+    assert not any(
+        entry["action"] == "Background work exceeded shutdown deadline"
+        for entry in logs(stack, "order-service")
+    )

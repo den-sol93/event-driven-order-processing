@@ -5,13 +5,18 @@ import json
 import logging
 import os
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import FrameType
 from typing import cast
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, status
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
 from uvicorn import Config, Server
 
+from service_runtime.database import check_database, is_database_unavailable
 from service_runtime.lifecycle import Lifecycle
 
 HTTP_DRAIN_SECONDS = 5
@@ -100,6 +105,24 @@ def configure_logging(service: str) -> None:
 
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@contextmanager
+def database_http_errors(detail: str) -> Iterator[None]:
+    try:
+        yield
+    except SQLAlchemyError as error:
+        if not is_database_unavailable(error):
+            raise
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail) from None
+
+
+async def require_database_ready(engine: AsyncEngine, detail: str) -> None:
+    with database_http_errors(detail):
+        try:
+            await check_database(engine)
+        except TimeoutError:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail) from None
 
 
 class ServiceServer(Server):

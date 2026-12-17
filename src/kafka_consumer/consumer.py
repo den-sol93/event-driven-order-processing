@@ -15,6 +15,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from event_contracts.codec import decode_event, event_key
 from event_contracts.schemas import Event
+from service_runtime.database import (
+    DatabaseBackoff,
+    is_database_unavailable,
+    wait_or_stop,
+)
 
 CONSUMER_STOP_TIMEOUT = 5.0
 OFFSET_COMMIT_TIMEOUT = 5.0
@@ -104,31 +109,31 @@ class EventConsumer:
         self.topic = topic
         consumer.subscribe([topic], listener=self.assignment)  # type: ignore[no-untyped-call]
 
-    async def consume_one(self, stopping: asyncio.Event | None = None) -> None:
+    async def consume_one(self, stopping: asyncio.Event | None = None) -> bool:
         deadline = asyncio.timeout(None if stopping is None else FETCH_POLL_SECONDS)
         try:
             async with deadline:
                 record = cast(EventRecord, await self.consumer.getone())
         except TimeoutError:
             if deadline.expired():
-                return
+                return False
             raise
         if stopping is not None and stopping.is_set():
-            return
+            return False
         partition = TopicPartition(record.topic, record.partition)
         epoch = self.assignment.epoch
         self.assignment.require(partition, epoch)
         if record.topic != self.topic or record.value is None:
             self._block(record, partition, "invalid topic or missing value")
-            return
+            return False
         try:
             event = decode_event(record.value)
         except ValidationError:
             self._block(record, partition, "invalid event envelope")
-            return
+            return False
         if record.key != event_key(event):
             self._block(record, partition, "invalid event key", event)
-            return
+            return False
 
         context = self._context(record, event)
         logger.debug("Kafka event received", extra=context)
@@ -137,9 +142,9 @@ class EventConsumer:
         except BlockPartition as error:
             self.assignment.require(partition, epoch)
             self._block(record, partition, str(error), event)
-            return
+            return False
         except SQLAlchemyError:
-            logger.warning(
+            logger.debug(
                 "Event transaction failed",
                 extra=context,
                 exc_info=True,
@@ -166,6 +171,7 @@ class EventConsumer:
                 "duration_ms": round((perf_counter() - started) * 1000, 3),
             },
         )
+        return True
 
     def _block(
         self,
@@ -264,6 +270,7 @@ async def _stop_consumer(
 async def run_consumer(
     create_session: Callable[[], EventConsumer], stopping: asyncio.Event | None = None
 ) -> None:
+    backoff = DatabaseBackoff()
     while stopping is None or not stopping.is_set():
         session = create_session()
         consumer = session.consumer
@@ -271,11 +278,16 @@ async def run_consumer(
         try:
             await consumer.start()  # type: ignore[no-untyped-call]
             while stopping is None or not stopping.is_set():
-                await session.consume_one(stopping)
+                if await session.consume_one(stopping):
+                    backoff.reset()
         except asyncio.CancelledError as error:
             cancellation = error
             raise
-        except (KafkaError, SQLAlchemyError, TimeoutError, OwnershipLost) as error:
+        except SQLAlchemyError as error:
+            if not is_database_unavailable(error):
+                raise
+            reason = None
+        except (KafkaError, TimeoutError, OwnershipLost) as error:
             reason = type(error).__name__
         else:
             return
@@ -284,8 +296,11 @@ async def run_consumer(
             await _stop_consumer(consumer, cancellation)
         if stopping is not None and stopping.is_set():
             return
+        if reason is None:
+            await backoff.wait(stopping, logger, "Consumer database unavailable")
+            continue
         logger.warning(
             "Consumer will rejoin from the confirmed position",
             extra={"reason": reason},
         )
-        await asyncio.sleep(0.25)
+        await wait_or_stop(0.25, stopping)

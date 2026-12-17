@@ -1,13 +1,17 @@
 """Общее хранилище PostgreSQL для издателей outbox обоих сервисов."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from uuid import uuid4
 
 from sqlalchemy import Table, Update, func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from event_contracts.codec import decode_event
-from outbox_publisher.application import OutboxMessage
+from outbox_publisher.application import OutboxDatabaseUnavailable, OutboxMessage
+from service_runtime.database import is_database_unavailable
 
 
 class PostgresOutbox:
@@ -16,6 +20,16 @@ class PostgresOutbox:
     ) -> None:
         self._sessions = sessions
         self._table = table
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[AsyncSession]:
+        try:
+            async with self._sessions.begin() as session:
+                yield session
+        except SQLAlchemyError as error:
+            if not is_database_unavailable(error):
+                raise
+            raise OutboxDatabaseUnavailable from error
 
     async def claim(self, lease_seconds: float) -> OutboxMessage | None:
         table = self._table
@@ -51,7 +65,7 @@ class PostgresOutbox:
                 table.c.attempts,
             )
         )
-        async with self._sessions.begin() as session:
+        async with self._transaction() as session:
             result = await session.execute(statement)
             row = result.mappings().one_or_none()
         if row is None:
@@ -93,6 +107,6 @@ class PostgresOutbox:
             .values(lease_token=None, lease_expires_at=None)
             .returning(table.c.event_id)
         )
-        async with self._sessions.begin() as session:
+        async with self._transaction() as session:
             result = await session.execute(statement)
             return result.scalar_one_or_none() is not None

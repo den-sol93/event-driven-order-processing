@@ -10,8 +10,9 @@ import pytest
 from aiokafka import TopicPartition
 from aiokafka.errors import KafkaConnectionError
 from fastapi.testclient import TestClient
+from psycopg.errors import AdminShutdown, UniqueViolation
 from sqlalchemy import URL, Result
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from event_contracts.codec import (
@@ -374,9 +375,7 @@ async def test_rejoin_discards_unconfirmed_local_position(
     if fail_at_commit:
         client.commit.side_effect = KafkaConnectionError
     else:
-        process.side_effect = OperationalError(
-            None, None, OSError("database unavailable")
-        )
+        process.side_effect = OperationalError(None, None, AdminShutdown())
     with pytest.raises(asyncio.CancelledError):
         await consumer.run_consumer("broker:9092", process, readiness)
     client.getone.assert_awaited_once()
@@ -384,7 +383,47 @@ async def test_rejoin_discards_unconfirmed_local_position(
     reconnect.stop.assert_awaited_once()
     process.assert_awaited_once()
     assert client.commit.await_count == int(fail_at_commit)
-    backoff.assert_awaited_once_with(0.25)
+    backoff.assert_awaited_once_with(0.25 if fail_at_commit else 0.5)
+    assert not readiness.ready
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent_error", [True, False])
+async def test_consumer_replays_only_after_an_availability_error(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch, permanent_error: bool
+) -> None:
+    readiness = ConsumerReadiness()
+    stopping = asyncio.Event()
+    loss = OperationalError(None, None, AdminShutdown())
+    integrity = IntegrityError(None, None, UniqueViolation())
+    process = AsyncMock(side_effect=[None, integrity if permanent_error else loss])
+    factory = MagicMock(return_value=client)
+    monkeypatch.setattr(consumer, "create_consumer", factory)
+
+    async def assign() -> None:
+        listener = client.subscribe.call_args.kwargs["listener"]
+        listener.on_partitions_assigned({PARTITION})
+
+    async def wait(*_: object) -> None:
+        stopping.set()
+
+    client.start.side_effect = assign
+    valid = client.getone.return_value
+    invalid = SimpleNamespace(**(vars(valid) | {"value": None}))
+    client.getone.side_effect = [invalid, valid, valid]
+    retry_wait = AsyncMock(side_effect=wait)
+    monkeypatch.setattr("service_runtime.database.wait_or_stop", retry_wait)
+    if permanent_error:
+        with pytest.raises(IntegrityError):
+            await consumer.run_consumer("broker:9092", process, readiness, stopping)
+        retry_wait.assert_not_awaited()
+    else:
+        await consumer.run_consumer("broker:9092", process, readiness, stopping)
+        retry_wait.assert_awaited_once_with(0.5, stopping)
+    assert process.await_count == 2
+    client.commit.assert_awaited_once()
+    client.stop.assert_awaited_once()
+    factory.assert_called_once()
     assert not readiness.ready
 
 
@@ -548,9 +587,7 @@ def test_payment_app_readiness_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> 
         connection.execute.side_effect = lambda _: setattr(states[0], "ready", False)
         assert http.get("/ready").status_code == 503
         states[0].ready = True
-        connection.execute.side_effect = OperationalError(
-            None, None, OSError("database unavailable")
-        )
+        connection.execute.side_effect = OperationalError(None, None, AdminShutdown())
         assert http.get("/ready").status_code == 503
     engine.dispose.assert_awaited_once()
 
