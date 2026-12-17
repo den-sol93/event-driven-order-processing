@@ -8,6 +8,8 @@ from time import perf_counter
 from typing import Protocol
 from uuid import UUID
 
+from service_runtime.database import DatabaseBackoff
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLEANUP_TIMEOUT = 2.0
@@ -15,6 +17,10 @@ DEFAULT_CLEANUP_TIMEOUT = 2.0
 
 class PublishUnavailable(Exception):
     """Брокер не подтвердил доставку, поэтому отправку события можно повторить."""
+
+
+class OutboxDatabaseUnavailable(Exception):
+    """Хранилище outbox временно недоступно."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +139,14 @@ class OutboxPublisher:
         return True
 
     async def run(self, stopping: asyncio.Event | None = None) -> None:
+        backoff = DatabaseBackoff()
         while stopping is None or not stopping.is_set():
-            if not await self.publish_once():
+            try:
+                published = await self.publish_once()
+            except OutboxDatabaseUnavailable:
+                # Новая итерация читает PostgreSQL, чтобы учесть возможный коммит.
+                await backoff.wait(stopping, logger, "Outbox database unavailable")
+                continue
+            backoff.reset()
+            if not published:
                 await asyncio.sleep(self._policy.idle_seconds)

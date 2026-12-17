@@ -1,6 +1,5 @@
 """HTTP-эндпоинты и управление ресурсами Order Service."""
 
-import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,8 +8,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Path, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import URL, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import URL
 
 from order_service.application import Currency, Order, OrderService
 from order_service.consumer import ORDER_GROUP, run_result_consumer
@@ -19,10 +17,12 @@ from order_service.persistence import create_database, outbox
 from order_service.repository import postgres_transactions
 from order_service.result_repository import postgres_result_transactions
 from outbox_publisher.runtime import run_publisher
-from service_runtime.http import health
+from service_runtime.database import check_database
+from service_runtime.http import database_http_errors, health, require_database_ready
 from service_runtime.lifecycle import Lifecycle, Worker
 
 logger = logging.getLogger(__name__)
+DATABASE_UNAVAILABLE = "Orders database unavailable"
 
 OrderId = Annotated[
     str,
@@ -58,14 +58,10 @@ def create_app(
             ),
         ]
 
-    async def check_database() -> None:
-        async with asyncio.timeout(5), engine.connect() as connection:
-            await connection.execute(select(1))
-
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
-            async with lifecycle.running(check_database, workers):
+            async with lifecycle.running(lambda: check_database(engine), workers):
                 yield
         finally:
             await engine.dispose()
@@ -81,13 +77,7 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Order Service unavailable",
             )
-        try:
-            await check_database()
-        except (SQLAlchemyError, TimeoutError) as error:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Orders database unavailable",
-            ) from error
+        await require_database_ready(engine, DATABASE_UNAVAILABLE)
         if not lifecycle.ready:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -103,11 +93,13 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Order Service unavailable",
             )
-        return await service.create_order(request.amount_minor, request.currency)
+        with database_http_errors(DATABASE_UNAVAILABLE):
+            return await service.create_order(request.amount_minor, request.currency)
 
     @app.get("/orders/{order_id}")
     async def get_order(order_id: OrderId) -> Order:
-        order = await service.get_order(UUID(order_id))
+        with database_http_errors(DATABASE_UNAVAILABLE):
+            order = await service.get_order(UUID(order_id))
         if order is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Order not found"

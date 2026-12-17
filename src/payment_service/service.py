@@ -1,13 +1,11 @@
 """Сборка компонентов и проверка готовности Payment Service."""
 
-import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, status
-from sqlalchemy import URL, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import URL
 
 from kafka_consumer.consumer import ConsumerReadiness
 from outbox_publisher.runtime import run_publisher
@@ -15,8 +13,8 @@ from payment_service.application import PaymentService
 from payment_service.consumer import PAYMENT_GROUP, run_consumer
 from payment_service.persistence import create_database, outbox
 from payment_service.repository import postgres_transactions
-from service_runtime.database import database_url
-from service_runtime.http import health, serve
+from service_runtime.database import check_database, database_url
+from service_runtime.http import health, require_database_ready, serve
 from service_runtime.lifecycle import Lifecycle, Worker
 
 
@@ -32,14 +30,10 @@ def create_app(database_url: URL, bootstrap_servers: str) -> FastAPI:
         lambda: run_publisher(sessions, outbox, bootstrap_servers, lifecycle.stopping),
     ]
 
-    async def check_database() -> None:
-        async with asyncio.timeout(5), engine.connect() as connection:
-            await connection.execute(select(1))
-
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
-            async with lifecycle.running(check_database, workers):
+            async with lifecycle.running(lambda: check_database(engine), workers):
                 yield
         finally:
             await engine.dispose()
@@ -55,13 +49,7 @@ def create_app(database_url: URL, bootstrap_servers: str) -> FastAPI:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Payment consumer unavailable",
             )
-        try:
-            await check_database()
-        except (SQLAlchemyError, TimeoutError) as error:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Payments database unavailable",
-            ) from error
+        await require_database_ready(engine, "Payments database unavailable")
         if not lifecycle.ready or not state.ready:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

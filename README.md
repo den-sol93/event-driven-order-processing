@@ -65,6 +65,22 @@ curl -i http://127.0.0.1:8000/orders/<order_id>
 Симулятор выдает успех для четного числового значения `order_id` и отказ `simulated_decline` для нечетного.
 Повторный GET покажет `paid` или `payment_failed`.
 
+### Временная недоступность PostgreSQL
+
+При запуске из текущего кода временная остановка базы после успешного старта оставляет процесс приложения живым.
+`GET /health` продолжает отвечать `200`. `GET /ready` затронутого сервиса и операции HTTP, требующие этой БД,
+возвращают `503`. Уже принятые заказы сохраняются. После возврата базы и обязательных компонентов готовность
+восстанавливается без перезапуска приложения. На холодном старте подключение к своей БД обязательно.
+
+Фоновые задачи ждут от 0,5 до 8 секунд между попытками доступа к БД. При остановке ожидание прерывается.
+Издатель заново читает outbox, учитывая возможный коммит предыдущей транзакции и срок аренды. Consumer возвращается к
+подтверждённой позиции Kafka и фиксирует следующий offset только после коммита БД. Повтор события сохраняет один
+платёж для того же заказа. Ошибки схемы, ограничений и конфигурации передаются вызывающему коду.
+
+При потере соединения на коммите исход запроса `POST /orders` с ответом `503` может быть неизвестен.
+Автоматический повтор выключен. У API нет клиентского ключа идемпотентности, поэтому повторная отправка
+может создать второй заказ.
+
 ## Демо отказа и восстановления
 
 Запустите Docker Engine с Linux-контейнерами и выполните из корня проекта одну из команд.
@@ -260,16 +276,23 @@ access**. После публикации доступность образа н
 
 ### Запуск из опубликованного образа
 
-В checkout, соответствующем релизу, подготовьте файлы паролей и укажите ссылку на образ. Пример для PowerShell.
+Следующие команды PowerShell запускают опубликованный `v1.0.0` из отдельного чистого клона.
+Образ Linux/amd64 содержит исходный релиз. Для показа автоматического восстановления PostgreSQL
+из текущего кода используйте локальную сборку.
 
 ```powershell
+git clone --branch v1.0.0 --depth 1 https://github.com/den-sol93/event-driven-order-processing.git demo-v1
+cd demo-v1
 uv run scripts/init_secrets.py
-$env:ORDER_PROCESSING_IMAGE = 'ghcr.io/den-sol93/event-driven-order-processing:1.2.3'
+$env:ORDER_PROCESSING_IMAGE = 'ghcr.io/den-sol93/event-driven-order-processing:1.0.0'
 docker compose -f compose.yaml -f compose.image.yaml pull
 docker compose -f compose.yaml -f compose.image.yaml up --no-build -d --wait
 docker buildx imagetools inspect $env:ORDER_PROCESSING_IMAGE
 docker image inspect --format '{{json .Config.Labels}}' $env:ORDER_PROCESSING_IMAGE
 ```
+
+Для интерактивного запуска того же образа используйте `uv run scripts/demo.py --image $env:ORDER_PROCESSING_IMAGE --interactive`.
+Скрипт скачивает недостающие образы PostgreSQL и Kafka и создаёт отдельный стенд.
 
 Сверьте digest из `imagetools inspect` с **Summary**, а метки `org.opencontainers.image.version` и
 `org.opencontainers.image.revision` с версией и SHA релиза. Для запуска по точному digest укажите значение
