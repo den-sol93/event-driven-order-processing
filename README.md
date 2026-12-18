@@ -1,350 +1,55 @@
-# Event-driven Order Processing System
+# Event-driven Order Processing
 
-Система принимает заказы, асинхронно имитирует оплату и возвращает итоговый статус.
-Проект исследует, как транзакции PostgreSQL, Transactional Outbox и Idempotent Consumer позволяют пережить недоступность
-Kafka и повторную доставку событий.
+Система принимает заказы по HTTP, асинхронно имитирует оплату и возвращает итоговый статус. Проект показывает, как Transactional Outbox и идемпотентный потребитель сохраняют обработку при временных отказах и повторной доставке.
 
-Стенд поднимает оба сервиса, две базы PostgreSQL и Kafka.
+## Архитектура и технологии
 
-## Как устроен MVP
-
-1. Order Service принимает заказ по HTTP и сохраняет заказ и `order.created` одной транзакцией в своей PostgreSQL.
-2. Publisher доставляет событие в Kafka. При временной недоступности брокера запись остается в outbox.
-3. Payment Service обрабатывает событие, записывает результат симуляции и создает `payment.completed` или `payment.failed` в своей PostgreSQL.
-4. Order Service получает результат и обновляет заказ. Оба потребителя подтверждают смещение после локального коммита, а повторные события распознают по `event_id`.
-
-## Запуск стенда
-
-Для проверки из чистого checkout - клонировать `main` из отдельного каталога.
-
-```text
-git clone --branch main https://github.com/den-sol93/event-driven-order-processing.git
-cd event-driven-order-processing
-git status --short
+```mermaid
+flowchart LR
+    Client[HTTP-клиент] --> Order[Order Service]
+    Order <--> Orders[(Orders DB + outbox)]
+    Order -->|order.created| Kafka[Kafka]
+    Kafka -->|order.created| Payment[Payment Service]
+    Payment <--> Payments[(Payments DB + outbox)]
+    Payment -->|payment.completed / payment.failed| Kafka
+    Kafka -->|результат оплаты| Order
 ```
 
-Пустой вывод `git status --short` - подтверждает чистый checkout.
+Python 3.15, FastAPI, SQLAlchemy async, Alembic, PostgreSQL 18, Kafka 4.4, Docker Compose, uv и GitHub Actions. У сервисов отдельные БД. Заказ и событие `order.created` записываются одной транзакцией. Payment Service аналогично сохраняет платёж и его исходящее событие. Потребители подтверждают следующий Kafka offset после коммита PostgreSQL и распознают повторную доставку по `event_id`.
 
-Запустите Docker Engine в режиме Linux-контейнеров. При первом запуске из корня репозитория создайте шесть файлов паролей.
-Compose соберёт образ, подготовит роли, применит миграции, настроит права runtime, создаст топики и дождётся готовности сервисов.
+## Поддерживаемые сценарии
 
-```text
+- Создание и чтение заказа. Симулятор возвращает успех для чётного числового значения UUID заказа и отказ `simulated_decline` для нечётного.
+- Создание заказов при остановленной Kafka. После запуска брокера outbox доставляет накопленные события.
+- В текущем коде сервисы переживают временную недоступность PostgreSQL после успешного старта и возобновляют обработку после восстановления.
+- Интерактивное демо связывает HTTP, PostgreSQL, Kafka и DEBUG-логи через `order_id` и `correlation_id`.
+
+## Требования к окружению
+
+Git, uv, Python 3.15, работающий Docker Engine с Linux-контейнерами и Docker Compose 2.24.4 или новее. Для первоначальной подготовки нужны доступ к источникам пакетов и Docker-образам и свободное место для образов и томов. Опубликованный GHCR-образ собран для Linux/amd64.
+
+## Быстрый запуск из исходников
+
+```console
+git clone https://github.com/den-sol93/event-driven-order-processing.git
+cd event-driven-order-processing
 uv run scripts/init_secrets.py
 docker compose up --build -d --wait
+docker compose ps
 ```
 
-Order Service доступен на `http://127.0.0.1:8000`, Payment Service - на `http://127.0.0.1:8001`.
-У обоих:
-- `GET /health` - живой ли сервис
-- `GET /ready` - готовность.
+Order Service доступен на `http://127.0.0.1:8000`, Payment Service на `http://127.0.0.1:8001`. При конфликте портов задайте значения из `.env.example` в отдельном `.env` или окружении. Для остановки с сохранением данных выполните `docker compose down`.
 
-Для Order Service достаточно Orders DB. Payment Service также требуется готовый consumer Kafka.
-
-Вызвать `curl`. Подставить `order_id` из ответа POST во второй запрос.
-
-```text
-curl -i --json '{"amount_minor":1250,"currency":"RUB"}' http://127.0.0.1:8000/orders
-curl -i http://127.0.0.1:8000/orders/<order_id>
-```
-
-`POST /orders` возвращает `201` после коммита, включая:
-- `order_id`
-- `correlation_id`
-- сумма
-- валюта
-- статус `pending_payment`
-- время создания
-
-Сумма задается целым числом от 1 до (2^63)−1 в минимальных денежных единицах.
-Допустимые валюты:
-- `RUB`
-- `USD`
-- `EUR`.
-
-Ошибки валидации возвращают `422`, неизвестный UUID - `404`.
-Ответ `422` содержит список `detail` с полями `loc`, `msg` и `type`. Сообщения и пути выбираются из безопасного списка.
-Для расширений запроса с неизвестным именем и для повреждённого JSON путь сокращён до `["body"]`.
-Исходные значения, дополнительные имена полей и контекст валидации отсутствуют в ответе и логах.
-Оба маршрута заказов объявляют эту структуру в OpenAPI.
-
-Симулятор выдает успех для четного числового значения `order_id` и отказ `simulated_decline` для нечетного.
-Повторный GET покажет `paid` или `payment_failed`.
-
-### Временная недоступность PostgreSQL
-
-При запуске из текущего кода временная остановка базы после успешного старта оставляет процесс приложения живым.
-`GET /health` продолжает отвечать `200`. `GET /ready` затронутого сервиса и операции HTTP, требующие этой БД,
-возвращают `503`. Уже принятые заказы сохраняются. После возврата базы и обязательных компонентов готовность
-восстанавливается без перезапуска приложения. На холодном старте подключение к своей БД обязательно.
-
-Фоновые задачи ждут от 0,5 до 8 секунд между попытками доступа к БД. При остановке ожидание прерывается.
-Издатель заново читает outbox, учитывая возможный коммит предыдущей транзакции и срок аренды. Consumer возвращается к
-подтверждённой позиции Kafka и фиксирует следующий offset только после коммита БД. Повтор события сохраняет один
-платёж для того же заказа. Ошибки схемы, ограничений и конфигурации передаются вызывающему коду.
-
-При потере соединения на коммите исход запроса `POST /orders` с ответом `503` может быть неизвестен.
-Автоматический повтор выключен. У API нет клиентского ключа идемпотентности, поэтому повторная отправка
-может создать второй заказ.
-
-## Демо отказа и восстановления
-
-Запустите Docker Engine с Linux-контейнерами и выполните из корня проекта одну из команд.
-
-```text
+```console
 uv run scripts/demo.py
 uv run scripts/demo.py --interactive
 ```
 
-Демо требует Docker Compose 2.24.4 или новее. Каждый прогон использует свой Compose-проект, сеть, тома и временные файлы
-паролей. PostgreSQL,
-Kafka и Payment Service доступны внутри сети демо. Docker назначает свободный loopback-порт для Order Service,
-поэтому основной стенд может работать одновременно с демо. Скрипт удаляет контейнеры, сеть, тома и образы своего проекта
-вместе с временными файлами паролей после завершения, при исключении и при прерывании через Ctrl+C.
+В автоматическом режиме три JSON-строки фиксируют обычную обработку, создание заказа без Kafka и возвращение итогового статуса после её запуска. Интерактивный режим добавляет локальные HTTP-ответы, строки outbox, partition и offset, DEBUG-логи и паузы на Enter. В обычном интерактивном режиме `s` с последующим Enter открывает Swagger UI, которому нужен доступ к CDN.
 
-Автоматический режим выводит три строки JSON. Интерактивный режим включает `LOG_LEVEL=DEBUG`, показывает реальные
-HTTP-ответы, строки PostgreSQL, позиции Kafka и журналы обоих сервисов для выбранного заказа. Между этапами нажимайте
-Enter. Клавиша `s` с последующим Enter открывает Swagger UI, адрес которого также выводится в начале прогона.
+## Запуск опубликованного Docker-образа
 
-| Этап (поле `stage`) | Что показывает строка JSON |
-|---|---|
-| `normal` | HTTP `201 pending_payment`, итоговый GET для того же заказа, заполненный `published_at` и подтвержденное Kafka-смещение |
-| `broker_stopped` | Kafka остановлена. Order Service отвечает `200` на `/ready` и `201` на новый заказ. PostgreSQL показывает `pending_payment` и `published_at: null` |
-| `recovered` | После запуска Kafka второй заказ получает итоговый статус. `order_id`, `event_id` и `correlation_id` прежние, `published_at` заполнен, смещение подтверждено |
-
-В `kafka` указаны партиция и offset события `order.created`, а также позиция группы `payment-service.v1` до и после обработки. Подтвержденная позиция соответствует следующему offset. Значение `null` в `committed_before` означает, что группа еще ничего не подтвердила в этой партиции. Поля с суффиксом `_ms` показывают время на стороне клиента. Замер восстановления включает запуск брокера и ожидание Docker healthcheck. В каждом условии выполняется один заказ, поэтому значения описывают конкретный прогон стенда.
-
-### Холодный старт без Kafka
-
-Этот ручной сценарий использует отдельный Compose-проект и отдельный набор паролей. В примере заданы
-альтернативные порты хоста. Выполните команды в отдельной сессии PowerShell.
-
-```powershell
-uv run scripts/init_secrets.py --directory .secrets/mvp080-cold
-$env:ORDERS_DB_SECRET_FILE = '.secrets/mvp080-cold/orders-db-password'
-$env:ORDERS_MIGRATOR_SECRET_FILE = '.secrets/mvp080-cold/orders-migrator-password'
-$env:ORDERS_RUNTIME_SECRET_FILE = '.secrets/mvp080-cold/orders-runtime-password'
-$env:PAYMENTS_DB_SECRET_FILE = '.secrets/mvp080-cold/payments-db-password'
-$env:PAYMENTS_MIGRATOR_SECRET_FILE = '.secrets/mvp080-cold/payments-migrator-password'
-$env:PAYMENTS_RUNTIME_SECRET_FILE = '.secrets/mvp080-cold/payments-runtime-password'
-$env:ORDER_SERVICE_PORT = '18000'
-$env:PAYMENT_SERVICE_PORT = '18001'
-$env:ORDERS_DB_PORT = '35432'
-$env:PAYMENTS_DB_PORT = '35433'
-$env:KAFKA_PORT = '29094'
-docker compose -p mvp080-cold up -d --wait kafka
-docker compose -p mvp080-cold stop kafka
-docker compose -p mvp080-cold up --build -d --wait order-service
-docker compose -p mvp080-cold ps --all
-curl -i http://127.0.0.1:18000/ready
-curl -i --json '{"amount_minor":1250,"currency":"RUB"}' http://127.0.0.1:18000/orders
-```
-
-В списке контейнеров `kafka` имеет статус `Exited`, `kafka-init` отсутствует. Ожидаемые ответы HTTP - `200` и `201`.
-Подставить UUID из ответа в оба запроса и проверить данные отдельным соединением `psql`.
-Заказ имеет статус `pending_payment`, `published_at` пуст.
-
-```text
-docker compose -p mvp080-cold exec -T orders-db psql -U orders -d orders -c "SELECT id, status FROM orders WHERE id = '<order_id>'"
-docker compose -p mvp080-cold exec -T orders-db psql -U orders -d orders -c "SELECT event_id, topic, published_at FROM outbox WHERE order_id = '<order_id>'"
-docker compose -p mvp080-cold up --build -d --wait payment-service
-curl -i http://127.0.0.1:18000/orders/<order_id>
-```
-
-Последний запуск поднимет Kafka, инициализатор и Payment Service. Order Service продолжит работу в исходном контейнере.
-Повторять GET для исходного заказа до `paid` или `payment_failed`.
-Для проверки публикации - повторить запрос к outbox и проверить заполненное `published_at`.
-
-### Остановка и логи
-
-`LOG_LEVEL` задаёт минимальный уровень прикладных логов обоих сервисов. Значения — `DEBUG`, `INFO` (по умолчанию),
-`WARNING`, `ERROR`, `CRITICAL`. Регистр и пробелы по краям игнорируются. Некорректное значение прерывает запуск
-сервиса. Уровень сторонних библиотек при этом остаётся прежним. Логи сервисов выводятся в JSON.
-
-Для основного стенда задайте `LOG_LEVEL=DEBUG` в `.env` либо передайте отдельный файл через `--env-file`.
-Пример для PowerShell.
-
-```powershell
-$env:LOG_LEVEL = 'DEBUG'
-docker compose up --build -d --wait
-docker compose logs --no-log-prefix order-service payment-service
-docker compose logs --no-log-prefix order-service payment-service | Select-String -SimpleMatch '<order_id>'
-```
-
-Для поиска подставьте `order_id` или `correlation_id` из ответа `POST /orders`. Поле `event_id` связывает
-публикацию и получение одного события, а `correlation_id` связывает заказ с событием результата оплаты.
-В DEBUG-записях Kafka `offset` указывает позицию записи, а `committed_offset` — следующую позицию группы.
-
-`docker compose stop order-service payment-service` подает SIGTERM обоим процессам. В логах видно завершение HTTP и фоновой работы.
-`docker compose down` - удаляет контейнеры, данные сохраняются в именованных томах.
-Для холодного сценария - добавить `-p mvp080-cold` после `docker compose` в каждой из команд.
-
-### Переменные окружения
-
-Настройки сети и пути к секретам по умолчанию заданы в Compose. [Пример `.env`](.env.example) можно использовать
-как шаблон для `docker compose --env-file <файл> up --build -d --wait`.
-
-| Переменные | Назначение |
-|---|---|
-| `LOG_LEVEL` | Минимальный уровень прикладных JSON-логов, по умолчанию `INFO` |
-| `ORDER_SERVICE_PORT`, `PAYMENT_SERVICE_PORT` | HTTP-порты хоста, по умолчанию `8000`, `8001` |
-| `ORDERS_DB_PORT`, `PAYMENTS_DB_PORT`, `KAFKA_PORT` | Порты хоста для PostgreSQL и Kafka, по умолчанию `25432`, `25433`, `19092` |
-| `ORDERS_DB_SECRET_FILE`, `PAYMENTS_DB_SECRET_FILE` | Пути к файлам bootstrap на хосте, по умолчанию внутри `.secrets/` |
-| `ORDERS_MIGRATOR_SECRET_FILE`, `PAYMENTS_MIGRATOR_SECRET_FILE` | Пути к файлам миграций на хосте |
-| `ORDERS_RUNTIME_SECRET_FILE`, `PAYMENTS_RUNTIME_SECRET_FILE` | Пути к файлам приложений на хосте |
-| `ORDERS_DATABASE_URL`, `PAYMENTS_DATABASE_URL` | Строки подключения для локального запуска Python и Alembic. В Compose используются адреса `orders-db:5432` и `payments-db:5432` без паролей |
-| `ORDERS_DATABASE_PASSWORD_FILE`, `PAYMENTS_DATABASE_PASSWORD_FILE` | Путь к файлу пароля для Python и Alembic. Compose задаёт его внутри контейнера |
-| `KAFKA_BOOTSTRAP_SERVERS` | Адрес брокера для сервисов, внутри сети Compose `kafka:29092`, с хоста `127.0.0.1:19092` |
-| `SERVICE_HOST` | Адрес привязки HTTP внутри процесса. Compose задает `0.0.0.0`, локальный запуск по умолчанию использует `127.0.0.1` |
-
-Compose публикует все порты только на loopback. При запуске Python или Alembic вне Docker можно по-прежнему
-передать существующий `*_DATABASE_URL` через окружение либо указать URL и отдельный `*_DATABASE_PASSWORD_FILE`.
-
-## Управление секретами
-
-`uv run scripts/init_secrets.py` генерирует шесть независимых паролей в `.secrets/`. Для Orders DB используются
-`orders-db-password`, `orders-migrator-password` и `orders-runtime-password`. Файлы Payments DB имеют префикс
-`payments-`. При повторном запуске валидные файлы сохраняются. Пустой, повреждённый или повторяющийся секрет
-вызывает ошибку. Каждый файл содержит одну строку UTF-8 с необязательным переводом строки LF.
-Специальные символы записываются без URL-кодирования.
-
-PostgreSQL получает только пароль bootstrap через `POSTGRES_PASSWORD_FILE`. Одноразовая задача provision получает
-пароли трёх ролей своей БД, формирует SCRAM-верификаторы на клиенте и настраивает роли в транзакции.
-Задача migrate получает только пароль migrator, приложение — только пароль runtime. Адреса и пути видны в
-конфигурации Compose. Значения читаются из файлов, исключены из Git и образа и отсутствуют в аргументах команд.
-При ошибке подготовки ролей оператор получает название операции, БД и безопасный код ошибки.
-
-Локальный Docker Compose монтирует обычные файлы. Содержимое хранится открытым текстом на диске и доступно
-пользователям с правами на каталог секретов или администрирование Docker. На Linux генератор создаёт каталог с
-режимом `0700` и файлы с режимом `0644`, чтобы их мог прочитать непривилегированный процесс внутри контейнера.
-На POSIX существующий каталог должен принадлежать текущему пользователю и исключать доступ группы и остальных.
-При небезопасных правах генератор завершает работу до записи файлов. Файлы паролей должны быть обычными файлами,
-поскольку генератор отклоняет символические ссылки.
-При ручной настройке используйте отдельный закрытый каталог на хосте и убедитесь, что файлы читаются из контейнера.
-Переопределённые пути держите в `.secrets/` или вне контекста сборки. Демо и интеграционные тесты создают свои наборы
-во временных каталогах, которые удаляются при выходе.
-
-### Роли и привилегии PostgreSQL
-
-| Роль | Orders DB | Payments DB | Назначение |
-|---|---|---|---|
-| Bootstrap | `orders` | `payments` | Администратор выделенного экземпляра, владелец БД, создание ролей и передача таблиц migrator |
-| Migrator | `orders_migrator` | `payments_migrator` | Подключение к своей БД, создание объектов в `public`, владение таблицами и `alembic_version`, применение Alembic и выдача прав runtime |
-| Runtime | `orders_runtime` | `payments_runtime` | Подключение к своей БД, `USAGE` на `public` и только перечисленные ниже операции |
-
-В `v1.0.0` миграции и приложения подключались под одной bootstrap-ролью каждой БД с `rolsuper=true`.
-В текущей версии migrator и runtime не имеют административных атрибутов или членств. Runtime не владеет
-БД, схемой и таблицами. Права `PUBLIC`, дававшие подключение, создание временных объектов и доступ к прикладной схеме,
-отзываются. Процедура рассчитана на выделенные экземпляры PostgreSQL этого стенда.
-
-| Таблица | SELECT для runtime | INSERT для runtime | UPDATE для runtime |
-|---|---|---|---|
-| Orders DB · `orders` | Все поля для GET и блокировки заказа | Поля нового заказа | Только `status`, также даёт доступ к `SELECT FOR UPDATE` |
-| Payments DB · `payments` | `order_id` для `ON CONFLICT` и `id` для `RETURNING` | Поля результата симуляции | Нет |
-| Обе БД · `outbox` | ID, тема, сериализованное событие, состояние аренды и доставки | ID, тема, сериализованное событие, время создания | `lease_token`, `lease_expires_at`, `published_at`, `attempts`, `next_attempt_at`. Эти права также нужны для `FOR UPDATE SKIP LOCKED` |
-| Обе БД · `processed_events` | `consumer_name`, `event_id` для `ON CONFLICT` и `RETURNING` | `consumer_name`, `event_id` | Нет |
-| Обе БД · `alembic_version` | Нет | Нет | Нет |
-
-Runtime не получает `DELETE`, `TRUNCATE`, DDL, право выдавать привилегии или переключаться на административные роли.
-Идентификаторы создаются приложением, поэтому доступ к последовательностям не нужен. При добавлении таблицы
-в миграции обновите матрицу в `scripts/database_roles.py` только после проверки фактических запросов.
-
-### Обновление существующего стенда
-
-1. Сделайте резервные копии обеих БД. Сохраните прежние файлы `orders-db-password`, `payments-db-password`
-   и исходное имя проекта Compose. Без действующего пароля bootstrap подготовка ролей завершится ошибкой.
-2. Остановите приложения командой `docker compose stop order-service payment-service`. В checkout новой версии
-   выполните `uv run scripts/init_secrets.py`. Генератор добавит четыре файла и сохранит исходные.
-3. Выполните `docker compose up --build -d --wait`. Задачи provision подключаются к имеющимся БД,
-   передают migrator прикладные таблицы и `alembic_version`. Миграции и выдача прав выполняются в одной транзакции.
-   Контейнеры приложений стартуют после её успешного завершения. Именованные тома и данные сохраняются.
-4. При необходимости повторите команду запуска с теми же файлами. Ревизии Alembic не переписываются.
-   Для отдельной повторной проверки используйте `docker compose run --rm --no-deps order-provision`, затем
-   `docker compose run --rm --no-deps order-migrate`. Аналогичные команды доступны для `payment-provision`
-   и `payment-migrate`.
-
-### Ротация
-
-Остановите приложения и замените нужные значения в закрытых файлах через редактор.
-Для migrator и runtime соответствующий provision установит пароль из файла при повторном запуске.
-Если меняется пароль bootstrap на существующем томе, назначьте тот же пароль роли внутри PostgreSQL.
-Войдите через `docker compose exec orders-db psql -U orders -d orders` и используйте интерактивную
-команду `\password orders`. Для Payments DB используйте `docker compose exec payments-db psql -U payments -d payments`
-и `\password payments`. PostgreSQL обрабатывает `POSTGRES_PASSWORD_FILE` только при первой инициализации тома.
-Выполните `docker compose up --build -d --force-recreate --wait`, чтобы перемонтировать файлы и применить пароли,
-сохранив именованные тома.
-
-### Проверка для защиты
-
-На локальном стенде текущей версии покажите атрибуты ролей командой
-`docker compose exec orders-db psql -U orders -d orders -c '\du'`.
-Для Payments DB используйте `docker compose exec payments-db psql -U payments -d payments -c '\du'`.
-Следующая проверка создаёт независимый Compose-проект и проверяет SQLSTATE `42501` при попытках DDL,
-`TRUNCATE`, `DELETE`, смены роли и прав из реально аутентифицированных сессий runtime обеих БД.
-
-```text
-uv run python -m pytest -v integration_tests/test_compose_services.py -k runtime_roles
-```
-
-Для показа безопасного `422` отправьте синтетическое ошибочное значение и убедитесь, что ответ содержит только
-`detail` с указанием поля и типа ошибки.
-
-```text
-curl -i --json '{"amount_minor":"synthetic-probe","currency":"RUB"}' http://127.0.0.1:8000/orders
-```
-
-## Проверки
-
-```text
-uv python install
-uv sync --locked
-uv lock --check
-uv run --no-sync --offline --no-python-downloads python scripts/verify.py
-uv run --no-sync --offline --no-python-downloads python -m pytest -q integration_tests
-```
-
-Для интеграционных тестов нужны Docker Engine с Linux-контейнерами и Docker Compose. GitHub Actions выполняет базовые проверки на Windows и Ubuntu, а интеграции и демо на Ubuntu.
-
-## Выпуск образа в GHCR
-
-CI запускает проверки при открытии и обновлении PR и при push в `main`. CD запускается при push релизного тега
-`vMAJOR.MINOR.PATCH`. Он проверяет формат версии и наличие коммита в истории `origin/main`, затем выполняет тот же
-набор проверок для полного SHA релиза.
-
-После проверок CD собирает один образ Linux/amd64 из общего Dockerfile. Демо с остановкой и запуском Kafka проверяет
-сервисы, задачи подготовки ролей и миграции. Задача публикации загружает проверенный образ из артефакта, сверяет
-его ID и публикует его в `ghcr.io/den-sol93/event-driven-order-processing`. Образ получает теги `1.2.3` и
-`sha-<полный SHA>` для Git-тега `v1.2.3`. OCI-метки указывают репозиторий, коммит, версию и описание. Итоговый
-digest указан в **Summary** прогона GitHub Actions.
-
-Публикации выполняются последовательно. CD создаёт тег после подтверждения GHCR, что манифест или пакет отсутствует.
-Ошибка доступа останавливает публикацию. При наличии тега с другим образом CD завершает работу до отправки тегов.
-При повторном запуске уже опубликованный тег проверяется и сохраняется. После публикации отдельный runner сверяет
-обе ссылки с итоговым digest, проверяет анонимный доступ и запускает скачанный образ по digest без сборки.
-Поскольку версия входит в метаданные образа,
-для следующего релиза используйте новый коммит в `main`. Отправляйте один релизный тег за раз и дождитесь завершения CD.
-
-### Создание релиза
-
-Выберите коммит из `main` после успешного CI. Ниже показан выпуск текущего коммита `main` с примером версии.
-
-```text
-git switch main
-git pull --ff-only origin main
-git tag -a v1.2.3 -m "Релиз v1.2.3"
-git push origin refs/tags/v1.2.3
-```
-
-Для публикации задача GitHub Actions использует встроенный `GITHUB_TOKEN` с правом `packages: write`. Если пакет уже
-существует, в его **Package settings** проверьте связь с репозиторием и права этого репозитория в **Manage Actions
-access**. После публикации доступность образа настраивается в **Package settings → Change visibility**. Публичный
-пакет можно скачать анонимно. Для закрытого пакета нужна аутентифицированная сессия с правом чтения.
-[Настройки доступа GitHub Packages](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
-
-### Запуск из опубликованного образа
-
-Следующие команды PowerShell запускают опубликованный `v1.0.0` из отдельного чистого клона.
-Образ Linux/amd64 содержит исходный релиз. Для показа восстановления PostgreSQL, разделения ролей и безопасного
-HTTP `422` используйте локальную сборку из актуального checkout. Compose-файлы для `v1.0.0` берите из его тега.
+Используйте файлы Compose из тега `v1.0.0`. У этого релиза свой набор файлов секретов и прежняя модель ролей. Пример для PowerShell в отдельном каталоге.
 
 ```powershell
 git clone --branch v1.0.0 --depth 1 https://github.com/den-sol93/event-driven-order-processing.git demo-v1
@@ -357,14 +62,148 @@ docker buildx imagetools inspect $env:ORDER_PROCESSING_IMAGE
 docker image inspect --format '{{json .Config.Labels}}' $env:ORDER_PROCESSING_IMAGE
 ```
 
-Для интерактивного запуска того же образа используйте `uv run scripts/demo.py --image $env:ORDER_PROCESSING_IMAGE --interactive`.
-Скрипт скачивает недостающие образы PostgreSQL и Kafka и создаёт отдельный стенд.
+В Bash задайте переменную командой `export ORDER_PROCESSING_IMAGE=ghcr.io/den-sol93/event-driven-order-processing:1.0.0`. Для интерактивного демо самого релиза используйте `uv run scripts/demo.py --image <образ> --interactive` в его checkout. Автономный режим, восстановление PostgreSQL, разделение ролей и безопасный формат 422 показывайте из текущего checkout.
 
-Сверьте digest из `imagetools inspect` с **Summary**, а метки `org.opencontainers.image.version` и
-`org.opencontainers.image.revision` с версией и SHA релиза. Для запуска по точному digest укажите значение
-`ghcr.io/den-sol93/event-driven-order-processing@sha256:<digest>` в `ORDER_PROCESSING_IMAGE`.
+## Подготовка и запуск автономного демо
 
-Для возврата к предыдущему выпуску используйте Compose-файлы этого выпуска, укажите его тег или digest и повторите
-`pull` и `up --no-build` с тем же именем проекта Compose. Используйте действующие файлы секретов и проверьте совместимость схем PostgreSQL
-с выбранным выпуском. Compose сохраняет именованные тома. Для локальной сборки используйте
-`docker compose up --build -d --wait` с основным файлом Compose.
+Подготовьте окружение в корне текущего checkout, пока сеть доступна.
+
+```console
+uv python install
+uv sync --locked
+docker build -t order-processing-defense:local .
+docker compose -f compose.yaml -f compose.demo.yaml pull --ignore-buildable
+```
+
+Запустите Docker локально. Автономный запуск проверяет Engine, Compose и все образы из итоговой конфигурации. Он использует готовый образ приложения, локальные PostgreSQL и Kafka и уже установленное Python-окружение.
+
+```console
+uv run --no-sync --offline --no-python-downloads python -u scripts/demo.py --image order-processing-defense:local --interactive --offline
+```
+
+В начале демо показывает адрес локальной схемы `/openapi.json`. Нажимайте Enter для перехода между этапами. Скрипт сам выполняет `GET /health`, `GET /ready`, ошибочный и корректный `POST /orders`, затем читает заказ через `GET /orders/{order_id}`. Все ответы получены от запущенного сервиса.
+
+Каждый прогон получает отдельный Compose-проект, сеть, тома, временные секреты и свободный loopback-порт Order Service. После завершения, ошибки или Ctrl+C скрипт удаляет временные ресурсы. Подготовленные образы можно использовать многократно. Поля `startup_ms`, `post_to_terminal_ms` и `restart_to_terminal_ms` измеряют запуск стенда, обычную обработку и восстановление после запуска Kafka. Первый и третий замеры включают ожидание готовности Docker.
+
+## HTTP API и примеры запросов
+
+Примеры для Bash. В PowerShell используйте `curl.exe`. Для переноса JSON в Windows PowerShell его можно передать через stdin, например `'{"amount_minor":1250,"currency":"RUB"}' | curl.exe -i --json '@-' http://127.0.0.1:8000/orders`.
+
+```bash
+curl -i http://127.0.0.1:8000/health
+curl -i http://127.0.0.1:8000/ready
+curl -i --json '{"amount_minor":1250,"currency":"RUB"}' http://127.0.0.1:8000/orders
+ORDER_ID='подставьте-uuid-из-ответа'
+curl -i "http://127.0.0.1:8000/orders/$ORDER_ID"
+curl -i --json '{"amount_minor":"invalid","currency":"RUB"}' http://127.0.0.1:8000/orders
+curl -i http://127.0.0.1:8000/openapi.json
+```
+
+Укажите UUID из ответа POST в `ORDER_ID`. Заказ возвращается со статусом `201 pending_payment`, затем один из итоговых статусов `paid` или `payment_failed` виден через GET. Допустимая сумма в минимальных денежных единицах от 1 до 2⁶³−1. Валюты `RUB`, `USD`, `EUR`. Неизвестный UUID возвращает `404`. Безопасный ответ `422` содержит список `detail` с `loc`, `msg` и `type`. Неизвестные имена полей и повреждённый JSON указывают на `body`.
+
+## Управление секретами и привилегиями
+
+`uv run scripts/init_secrets.py` создаёт шесть независимых паролей в `.secrets/` и сохраняет действующие файлы. PostgreSQL читает bootstrap-пароль через `POSTGRES_PASSWORD_FILE`. Задача provision получает три файла только своей БД. Мигратор и приложение получают по одному файлу своей роли. Каталог исключён из Git и Docker build context.
+
+Локальный Compose монтирует обычные файлы с открытым текстом. На POSIX каталог должен принадлежать текущему пользователю и исключать доступ группы и остальных. Генератор создаёт каталог с режимом `0700` и файлы с режимом `0644` для чтения непривилегированным процессом контейнера. Он отклоняет небезопасный каталог и символические ссылки. Администратор Docker сохраняет доступ к секретам. Переопределённые пути держите в `.secrets/` или вне контекста сборки.
+
+| Роль | Orders DB | Payments DB | Назначение |
+|---|---|---|---|
+| Bootstrap | `orders` | `payments` | Администратор отдельного экземпляра, владелец БД |
+| Migrator | `orders_migrator` | `payments_migrator` | Владение таблицами и `alembic_version`, Alembic и выдача прав runtime |
+| Runtime | `orders_runtime` | `payments_runtime` | Подключение только к своей БД, `USAGE` на `public` и операции из таблицы ниже |
+
+| Таблица | SELECT для runtime | INSERT для runtime | UPDATE для runtime |
+|---|---|---|---|
+| Orders · `orders` | Все поля для GET и блокировки | Поля нового заказа | `status`, также нужен для `FOR UPDATE` |
+| Payments · `payments` | `order_id` для `ON CONFLICT`, `id` для `RETURNING` | Поля результата | Нет |
+| Обе БД · `outbox` | ID, тема, событие, состояние аренды и доставки | ID, тема, событие, время создания | Поля аренды, доставки и повторов, также нужны для `FOR UPDATE SKIP LOCKED` |
+| Обе БД · `processed_events` | `consumer_name`, `event_id` | `consumer_name`, `event_id` | Нет |
+| Обе БД · `alembic_version` | Нет | Нет | Нет |
+
+Права `PUBLIC` на подключение, временные объекты и прикладную схему отозваны. Runtime не владеет объектами и не получает административных прав, DDL, `DELETE`, `TRUNCATE` или доступа к последовательностям.
+
+**Обновление с прежних ролей.** Сохраните резервные копии обеих БД, имя проекта Compose и действующие файлы `orders-db-password` и `payments-db-password`. Остановите приложения командой `docker compose stop order-service payment-service`. В новом checkout выполните `uv run scripts/init_secrets.py` и `docker compose up --build -d --wait`. Provision передаст существующие таблицы migrator, Alembic применит миграции и выдаст права runtime. Тома сохраняются. Процедуру можно повторить с теми же файлами. Диагностика provision указывает операцию, БД и безопасный код ошибки.
+
+**Ротация.** Остановите приложения и замените нужные значения в закрытых файлах через редактор. Для runtime и migrator пароль применяет provision. Для bootstrap на существующем томе выполните `docker compose exec orders-db psql -U orders -d orders` и используйте интерактивное `\password orders`. Для Payments DB используйте `docker compose exec payments-db psql -U payments -d payments` и `\password payments`. Затем выполните `docker compose up --build -d --force-recreate --wait`, сохранив тома.
+
+**Проверка ролей.** Выполните `docker compose exec orders-db psql -U orders -d orders -c '\du'` и аналогичную команду для Payments DB. Интеграционный тест `uv run python -m pytest -v integration_tests/test_compose_services.py -k runtime_roles` проверяет отказы SQLSTATE `42501` из сессий runtime обеих БД.
+
+## Отказоустойчивость и восстановление
+
+**Автоматическое восстановление.** При временной недоступности Kafka outbox остаётся в PostgreSQL, а publisher повторяет отправку с задержкой до 30 секунд. После успешного старта временная потеря БД оставляет `/health` доступным. `/ready` затронутого сервиса и HTTP-операции с его БД возвращают `503`. Повторы доступа к БД используют задержку от 0,5 до 8 секунд. После восстановления сервисы продолжают работу. Для готовности Order Service нужна Orders DB. У Payment Service также проверяется потребитель Kafka.
+
+Установите `LOG_LEVEL=DEBUG` в окружении Compose или `.env`, затем пересоздайте приложения через `docker compose up -d --wait`. Уровень по умолчанию `INFO`. Поддерживаются `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. Поиск записей заказа в PowerShell
+
+```powershell
+docker compose logs --no-color --no-log-prefix order-service payment-service |
+    Select-String -SimpleMatch '<order_id>'
+```
+
+### Разбор заблокированной партиции Kafka
+
+Потребитель приостанавливает только затронутую партицию и оставляет проблемный offset неподтверждённым. Это происходит при отсутствующем значении, ошибке конверта, несовпадении ключа или типа события, а также когда результат оплаты относится к отсутствующему заказу. Готовность Order Service подтверждает доступ к БД, а продвижение потребителя определяют отдельно.
+
+1. Найдите структурированную запись `Event blocked its partition`. Например, в PowerShell
+
+   ```powershell
+   docker compose logs --no-color --no-log-prefix order-service payment-service |
+       ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} } |
+       Where-Object { $_.action -eq 'Event blocked its partition' } |
+       Select-Object time,service,reason,topic,partition,offset,order_id,event_id,correlation_id
+   ```
+
+   При повреждённом конверте идентификаторы могут отсутствовать. Для поиска сохраните `topic`, `partition`, `offset` и доступные UUID. Полный payload для диагностики не нужен.
+
+2. Сравните `CURRENT-OFFSET` и `LOG-END-OFFSET` в нужной партиции. `CURRENT-OFFSET` указывает следующую запись для группы, а `-` означает отсутствие коммита. Проверьте, что группа осталась на проблемной позиции либо перед ней.
+
+   ```console
+   docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:29092 --group order-service.v1 --describe
+   docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:29092 --group payment-service.v1 --describe
+   ```
+
+   `order-service.v1` читает `payments.events.v1`, а `payment-service.v1` читает `orders.events.v1`.
+
+3. В PostgreSQL сопоставьте заказ, отметку обработки события и исходящую запись. Откройте сеанс Orders DB или Payments DB и подставьте подтверждённые UUID вместо маркеров. Используйте `orders` в Orders DB, `payments` в Payments DB.
+
+   ```console
+   docker compose exec orders-db psql -X -U orders -d orders
+   docker compose exec payments-db psql -X -U payments -d payments
+   ```
+
+   ```sql
+   SELECT id, correlation_id, status FROM orders WHERE id = '<order_id>';
+   SELECT id, order_id, status FROM payments WHERE order_id = '<order_id>';
+   SELECT event_id, topic, published_at, attempts FROM outbox WHERE order_id = '<order_id>';
+   SELECT consumer_name, event_id FROM processed_events WHERE event_id = '<event_id>';
+   ```
+
+4. Если исходный заказ потерян и его состояние можно подтвердить по проверенной резервной копии, восстановите подлинную строку с теми же `order_id`, `correlation_id` и исходными полями. Сначала проверьте копию на отдельном стенде и сверьте связанное состояние обеих БД и outbox. Новый POST создаёт другой заказ и не устраняет причину. После исправления перезапустите затронутый consumer командой `docker compose restart order-service` или `docker compose restart payment-service`. Потребитель перечитает запись с подтверждённой позиции группы.
+5. Сверьте итоговый статус и отметку события в PostgreSQL. При DEBUG найдите `Kafka offset committed` с той же партицией и `committed_offset = offset + 1`. Подтвердите продвижение группы и обработку уже имеющихся следующих записей этой партиции.
+6. Если исходные данные нельзя восстановить или запись сама повреждена, оставьте позицию группы без изменений, сохраните метаданные и эскалируйте разбор. Добавление исправленного события в конец журнала не разблокирует более раннюю запись.
+
+## Запуск тестов
+
+```console
+uv sync --locked
+uv lock --check
+uv run --no-sync --offline --no-python-downloads python scripts/verify.py
+uv run --no-sync --offline --no-python-downloads python -m pytest -q integration_tests
+```
+
+Штатная проверка включает Ruff с профилем `E4`, `E7`, `E9`, `F`, `I`, форматирование Ruff, строгий mypy и базовые тесты с порогом 100% покрытия строк и ветвлений `src`. Интеграции используют реальные PostgreSQL и Kafka в изолированных стендах и проверяют в том числе повторную доставку, отказы и права runtime.
+
+## CI/CD
+
+CI проверяет PR и push в `main`. Базовые проверки идут на Ubuntu и Windows, интеграции и Compose-демо на Ubuntu. CD при отправке нового тега `vMAJOR.MINOR.PATCH` проверяет принадлежность коммита к `main`, повторяет проверки для релизного SHA, собирает универсальный образ и проверяет его запуском демо. В GHCR попадает этот же образ с тегами версии и `sha-<полный SHA>` и метками OCI. Digest указан в Summary. Конфликтующий тег останавливает публикацию.
+
+Для будущего выпуска после зелёного CI синхронизируйте `main`, выберите новую свободную версию, создайте аннотированный тег командой `git tag -a <новый-тег> -m "Релиз <новый-тег>"` и отправьте только его через `git push origin refs/tags/<новый-тег>`. Замените маркеры действительным тегом перед выполнением. Публикация использует `GITHUB_TOKEN`. Видимость и доступ Actions настраиваются в Package settings GHCR. Для закрытого пакета скачивание требует права чтения.
+
+Сверьте digest образа через `docker buildx imagetools inspect` с Summary, а `org.opencontainers.image.version` и `org.opencontainers.image.revision` с версией и SHA. Для точного запуска задайте `ORDER_PROCESSING_IMAGE=ghcr.io/den-sol93/event-driven-order-processing@sha256:<digest>`. Для отката возьмите Compose-файлы, тег или digest прежнего выпуска. Перед `pull` и `up --no-build` под прежним именем проекта проверьте совместимость схем и секретов и сделайте резервную копию. В частности, `v1.0.0` использует прежние роли PostgreSQL.
+
+## Ограничения проекта
+
+- Доставка at-least-once. После потери соединения на коммите `503` от `POST /orders` может означать неизвестный исход. У API нет клиентского ключа идемпотентности, и повторный запрос может создать ещё один заказ.
+- Холодный старт требует доступной БД каждого запускаемого сервиса. В стенде один брокер Kafka, локальные тома и симулятор платежей.
+- Приостановленная запись Kafka требует вмешательства при проблеме данных. Автоматического пропуска, DLQ и отдельного административного API нет.
+- Штатный Payment Service сам запускает издатель outbox. Команда `payment-outbox-publisher` служит для отдельного запуска только издателя при локальной диагностике, с настройками БД и Kafka из окружения.
