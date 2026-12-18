@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import webbrowser
@@ -11,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Any, cast
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
 
@@ -22,6 +24,14 @@ KAFKA_BIN = "/opt/kafka/bin"
 POLL_INTERVAL = 0.25
 POLL_TIMEOUT = 30
 RECOVERY_TIMEOUT = 90
+PREBUILT_FLAGS = ("--no-build", "--pull", "never")
+OFFLINE_PREPARATION = (
+    "До отключения сети выполните uv sync --locked, подготовьте образ приложения "
+    "(например, docker build -t <образ> .) и загрузите инфраструктуру командой "
+    "docker compose -f compose.yaml "
+    "-f compose.demo.yaml pull --ignore-buildable. "
+    "Также можно импортировать сохранённые образы командой docker load."
+)
 
 
 @dataclass(frozen=True)
@@ -30,6 +40,10 @@ class Order:
     correlation_id: str
     post_ms: int
     started_at: float
+
+
+class OfflinePreparationError(RuntimeError):
+    """Окружение не готово к автономному запуску."""
 
 
 def json_object(raw: str | bytes) -> dict[str, Any]:
@@ -52,15 +66,31 @@ def request(
 ) -> tuple[int, dict[str, Any]]:
     headers = {"Content-Type": "application/json"} if data is not None else {}
     opener = build_opener(ProxyHandler({}))
-    with opener.open(Request(f"{api}{path}", data, headers), timeout=5) as reply:
+    try:
+        response = opener.open(Request(f"{api}{path}", data, headers), timeout=5)
+    except HTTPError as error:
+        with error:
+            return error.code, json_object(error.read())
+    with response as reply:
         return reply.status, json_object(reply.read())
 
 
 class Demo:
-    def __init__(self, *, interactive: bool = False, image: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        interactive: bool = False,
+        image: str | None = None,
+        offline: bool = False,
+    ) -> None:
+        if offline and not image:
+            raise OfflinePreparationError(
+                "--offline требует --image с локальным образом."
+            )
         self.project = f"mvp120-demo-{uuid4().hex[:12]}"
         self.interactive = interactive
         self.image = image
+        self.offline = offline
         self.compose_files = ["--file", "compose.yaml", "--file", "compose.demo.yaml"]
         self.api = ""
         # Значения примера перекрывают настройки вызывающей оболочки только для Compose.
@@ -78,6 +108,9 @@ class Demo:
     def pause(self, explanation: str) -> None:
         if self.interactive:
             print(f"\n{explanation}", flush=True)
+            if self.offline:
+                input("Enter — продолжить: ")
+                return
             while input("Enter — продолжить, s — открыть Swagger UI: ").lower() == "s":
                 url = f"{self.api}/docs"
                 if not webbrowser.open(url):
@@ -87,6 +120,20 @@ class Demo:
         if self.interactive:
             print(title, flush=True)
             emit(**fields)
+
+    def show_api(self) -> None:
+        if not self.interactive:
+            return
+        for path, data, expected in (
+            ("/health", None, 200),
+            ("/ready", None, 200),
+            ("/orders", b'{"amount_minor":"invalid","currency":"RUB"}', 422),
+        ):
+            status, body = request(self.api, path, data=data)
+            method = "POST" if data is not None else "GET"
+            self.show(f"Ответ {method} {path}", http_status=status, body=body)
+            if status != expected:
+                raise RuntimeError(f"Ожидался HTTP {expected} для {method} {path}")
 
     def new_order(self) -> Order:
         started_at = monotonic()
@@ -129,25 +176,71 @@ class Demo:
         )
         records = []
         for line in lines.splitlines():
-            record = json_object(line)
-            if (
-                record["order_id"] == order.id
-                and record["correlation_id"] == order.correlation_id
+            try:
+                record = json_object(line)
+            except ValueError:
+                continue
+            if not (
+                record.get("order_id") == order.id
+                and record.get("correlation_id") == order.correlation_id
+                and record.get("service") in ("order-service", "payment-service")
+                and isinstance(record.get("time"), str)
+                and record["time"]
+                and isinstance(record.get("action"), str)
+                and record["action"]
                 and (
-                    record["level"] == "DEBUG"
-                    or record["action"] == "Outbox retry scheduled"
+                    record.get("level") == "DEBUG"
+                    or (
+                        record.get("level") == "WARNING"
+                        and record["action"] == "Outbox retry scheduled"
+                    )
                 )
             ):
-                records.append(record)
+                continue
+            fields = {
+                name: record[name]
+                for name in (
+                    "time",
+                    "level",
+                    "service",
+                    "action",
+                    "order_id",
+                    "correlation_id",
+                )
+            }
+            for name in ("event_id", "topic"):
+                if isinstance(record.get(name), str):
+                    fields[name] = record[name]
+            for name in ("partition", "offset", "committed_offset", "attempt"):
+                if type(record.get(name)) is int:
+                    fields[name] = record[name]
+            for name in ("duration_ms", "delay_seconds"):
+                value = record.get(name)
+                if type(value) is int or (
+                    type(value) is float and math.isfinite(value)
+                ):
+                    fields[name] = value
+            records.append(fields)
         if not records:
-            raise RuntimeError(f"No diagnostics found for order {order.id}")
+            raise RuntimeError(
+                f"В журналах нет диагностических записей для заказа {order.id}."
+            )
         print("Записи из журналов сервисов для этого заказа", flush=True)
         for record in sorted(records, key=lambda entry: entry["time"]):
             print(json.dumps(record, ensure_ascii=False), flush=True)
 
+    def docker(self, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["docker", *args],
+            env=self.settings,
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+            timeout=timeout,
+        )
+
     def compose(self, *args: str, timeout: int = 30) -> str:
-        command = [
-            "docker",
+        result = self.docker(
             "compose",
             *self.compose_files,
             "--env-file",
@@ -155,13 +248,6 @@ class Demo:
             "--project-name",
             self.project,
             *args,
-        ]
-        result = subprocess.run(
-            command,
-            env=self.settings,
-            capture_output=True,
-            encoding="utf-8",
-            check=False,
             timeout=timeout,
         )
         if result.returncode:
@@ -169,6 +255,60 @@ class Demo:
                 f"Docker Compose command failed: {' '.join(args)}\n{result.stderr}"
             )
         return result.stdout.strip()
+
+    def check_offline_environment(self) -> None:
+        try:
+            engine = self.docker("info", "--format", "{{.ServerVersion}}")
+        except OSError, subprocess.TimeoutExpired:
+            raise OfflinePreparationError(
+                "Docker Engine недоступен. Запустите Docker."
+            ) from None
+        if engine.returncode:
+            raise OfflinePreparationError("Docker Engine недоступен. Запустите Docker.")
+        try:
+            self.compose("version", "--short")
+        except RuntimeError, subprocess.TimeoutExpired:
+            raise OfflinePreparationError(
+                "Docker Compose недоступен. Проверьте установку."
+            ) from None
+        try:
+            services = json_object(self.compose("config", "--format", "json"))[
+                "services"
+            ]
+        except KeyError, ValueError, RuntimeError, subprocess.TimeoutExpired:
+            raise OfflinePreparationError(
+                "Не удалось прочитать конфигурацию Compose для демо."
+            ) from None
+        if not isinstance(services, dict) or not services:
+            raise OfflinePreparationError(
+                "В конфигурации Compose для демо нет сервисов."
+            )
+        images = set()
+        for name, service in services.items():
+            if (
+                not isinstance(service, dict)
+                or "build" in service
+                or not isinstance(service.get("image"), str)
+                or not service["image"]
+            ):
+                raise OfflinePreparationError(
+                    f"Сервис {name} должен использовать готовый образ."
+                )
+            images.add(service["image"])
+        missing = []
+        for image in sorted(images):
+            try:
+                result = self.docker("image", "inspect", "--", image)
+            except subprocess.TimeoutExpired:
+                raise OfflinePreparationError(
+                    "Docker не ответил при проверке локальных образов."
+                ) from None
+            if result.returncode:
+                missing.append(image)
+        if missing:
+            raise OfflinePreparationError(
+                f"Нет локальных образов: {', '.join(missing)}. {OFFLINE_PREPARATION}"
+            )
 
     def outbox(self, order: Order) -> dict[str, Any]:
         query = f"""
@@ -319,6 +459,8 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             ExitStack() as cleanup,
         ):
             self.settings.update(initialize_secrets(Path(directory)))
+            if self.offline:
+                self.check_offline_environment()
             cleanup_flags = ("--rmi", "local") if self.image is None else ()
             cleanup.callback(
                 self.compose, "down", "--volumes", *cleanup_flags, timeout=90
@@ -328,7 +470,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                     f"Запускаем изолированный стенд {self.project} с LOG_LEVEL=DEBUG."
                 )
             startup_flags: tuple[str, ...] = ("--build",)
-            if self.image is not None:
+            if self.image is not None and not self.offline:
                 self.compose(
                     "pull",
                     "--policy",
@@ -338,7 +480,9 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                     "kafka",
                     timeout=300,
                 )
-                startup_flags = ("--no-build", "--pull", "never")
+            if self.image is not None:
+                startup_flags = PREBUILT_FLAGS
+            startup_started = monotonic()
             self.compose(
                 "up",
                 *startup_flags,
@@ -348,12 +492,18 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 "60",
                 timeout=600,
             )
+            startup_ms = elapsed_ms(startup_started)
             self.api = f"http://{self.compose('port', 'order-service', '8000')}"
             order_container = self.compose("ps", "-q", "order-service")
-            self.pause(
-                f"Swagger UI доступен по адресу {self.api}/docs. "
-                "Создадим заказ при работающей Kafka и дождёмся результата оплаты."
+            api_help = (
+                f"Локальная схема OpenAPI доступна по адресу {self.api}/openapi.json."
+                if self.offline
+                else f"Swagger UI доступен по адресу {self.api}/docs."
             )
+            self.pause(
+                f"{api_help} Проверим HTTP API и обработаем заказ при работающей Kafka."
+            )
+            self.show_api()
             initial_offsets = self.offsets()
             normal = self.new_order()
             terminal = self.wait_terminal(normal)
@@ -370,6 +520,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 post_status=201,
                 initial_status="pending_payment",
                 get_status=200,
+                startup_ms=startup_ms,
                 post_ms=normal.post_ms,
                 post_to_terminal_ms=normal_ms,
                 outbox=outbox,
@@ -404,6 +555,10 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 while pending["attempts"] == 0 and monotonic() < deadline:
                     sleep(POLL_INTERVAL)
                     pending = self.outbox(outage)
+                if pending["attempts"] == 0:
+                    raise TimeoutError(
+                        "В PostgreSQL нет подтверждения повторной попытки доставки."
+                    )
             self.show_logs(outage)
             emit(
                 stage="broker_stopped",
@@ -417,8 +572,16 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 "Запустим Kafka и проследим доставку события для того же заказа."
             )
             recovery_started = monotonic()
+            recovery_flags = PREBUILT_FLAGS if self.offline else ()
             self.compose(
-                "up", "-d", "--wait", "--wait-timeout", "60", "kafka", timeout=90
+                "up",
+                *recovery_flags,
+                "-d",
+                "--wait",
+                "--wait-timeout",
+                "60",
+                "kafka",
+                timeout=90,
             )
             terminal = self.wait_terminal(outage, timeout=RECOVERY_TIMEOUT)
             recovery_ms = elapsed_ms(recovery_started)
@@ -456,8 +619,15 @@ if __name__ == "__main__":
         help="показать этапы с паузами и DEBUG-логами",
     )
     parser.add_argument("--image", help="использовать локально доступный готовый образ")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="запустить демо без скачивания и сборки образов",
+    )
     args = parser.parse_args()
     try:
-        Demo(interactive=args.interactive, image=args.image).run()
+        Demo(interactive=args.interactive, image=args.image, offline=args.offline).run()
+    except OfflinePreparationError as error:
+        raise SystemExit(str(error)) from None
     except KeyboardInterrupt:
         raise SystemExit(130) from None
