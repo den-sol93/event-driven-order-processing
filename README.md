@@ -25,8 +25,8 @@ git status --short
 
 Пустой вывод `git status --short` - подтверждает чистый checkout.
 
-Запустите Docker Engine в режиме Linux-контейнеров. При первом запуске из корня репозитория создайте два файла паролей.
-Затем Compose соберёт образ, применит миграции, создаст топики и дождётся готовности обоих сервисов.
+Запустите Docker Engine в режиме Linux-контейнеров. При первом запуске из корня репозитория создайте шесть файлов паролей.
+Compose соберёт образ, подготовит роли, применит миграции, настроит права runtime, создаст топики и дождётся готовности сервисов.
 
 ```text
 uv run scripts/init_secrets.py
@@ -62,6 +62,11 @@ curl -i http://127.0.0.1:8000/orders/<order_id>
 - `EUR`.
 
 Ошибки валидации возвращают `422`, неизвестный UUID - `404`.
+Ответ `422` содержит список `detail` с полями `loc`, `msg` и `type`. Сообщения и пути выбираются из безопасного списка.
+Для расширений запроса с неизвестным именем и для повреждённого JSON путь сокращён до `["body"]`.
+Исходные значения, дополнительные имена полей и контекст валидации отсутствуют в ответе и логах.
+Оба маршрута заказов объявляют эту структуру в OpenAPI.
+
 Симулятор выдает успех для четного числового значения `order_id` и отказ `simulated_decline` для нечетного.
 Повторный GET покажет `paid` или `payment_failed`.
 
@@ -110,13 +115,17 @@ Enter. Клавиша `s` с последующим Enter открывает Swa
 
 ### Холодный старт без Kafka
 
-Этот ручной сценарий использует отдельный Compose-проект и отдельную пару паролей. В примере заданы
+Этот ручной сценарий использует отдельный Compose-проект и отдельный набор паролей. В примере заданы
 альтернативные порты хоста. Выполните команды в отдельной сессии PowerShell.
 
 ```powershell
 uv run scripts/init_secrets.py --directory .secrets/mvp080-cold
 $env:ORDERS_DB_SECRET_FILE = '.secrets/mvp080-cold/orders-db-password'
+$env:ORDERS_MIGRATOR_SECRET_FILE = '.secrets/mvp080-cold/orders-migrator-password'
+$env:ORDERS_RUNTIME_SECRET_FILE = '.secrets/mvp080-cold/orders-runtime-password'
 $env:PAYMENTS_DB_SECRET_FILE = '.secrets/mvp080-cold/payments-db-password'
+$env:PAYMENTS_MIGRATOR_SECRET_FILE = '.secrets/mvp080-cold/payments-migrator-password'
+$env:PAYMENTS_RUNTIME_SECRET_FILE = '.secrets/mvp080-cold/payments-runtime-password'
 $env:ORDER_SERVICE_PORT = '18000'
 $env:PAYMENT_SERVICE_PORT = '18001'
 $env:ORDERS_DB_PORT = '35432'
@@ -179,7 +188,9 @@ docker compose logs --no-log-prefix order-service payment-service | Select-Strin
 | `LOG_LEVEL` | Минимальный уровень прикладных JSON-логов, по умолчанию `INFO` |
 | `ORDER_SERVICE_PORT`, `PAYMENT_SERVICE_PORT` | HTTP-порты хоста, по умолчанию `8000`, `8001` |
 | `ORDERS_DB_PORT`, `PAYMENTS_DB_PORT`, `KAFKA_PORT` | Порты хоста для PostgreSQL и Kafka, по умолчанию `25432`, `25433`, `19092` |
-| `ORDERS_DB_SECRET_FILE`, `PAYMENTS_DB_SECRET_FILE` | Пути на хосте к файлам паролей, по умолчанию внутри `.secrets/` |
+| `ORDERS_DB_SECRET_FILE`, `PAYMENTS_DB_SECRET_FILE` | Пути к файлам bootstrap на хосте, по умолчанию внутри `.secrets/` |
+| `ORDERS_MIGRATOR_SECRET_FILE`, `PAYMENTS_MIGRATOR_SECRET_FILE` | Пути к файлам миграций на хосте |
+| `ORDERS_RUNTIME_SECRET_FILE`, `PAYMENTS_RUNTIME_SECRET_FILE` | Пути к файлам приложений на хосте |
 | `ORDERS_DATABASE_URL`, `PAYMENTS_DATABASE_URL` | Строки подключения для локального запуска Python и Alembic. В Compose используются адреса `orders-db:5432` и `payments-db:5432` без паролей |
 | `ORDERS_DATABASE_PASSWORD_FILE`, `PAYMENTS_DATABASE_PASSWORD_FILE` | Путь к файлу пароля для Python и Alembic. Compose задаёт его внутри контейнера |
 | `KAFKA_BOOTSTRAP_SERVERS` | Адрес брокера для сервисов, внутри сети Compose `kafka:29092`, с хоста `127.0.0.1:19092` |
@@ -190,16 +201,17 @@ Compose публикует все порты только на loopback. При 
 
 ## Управление секретами
 
-`uv run scripts/init_secrets.py` генерирует независимые пароли из криптографически стойких случайных данных
-и сохраняет их в `.secrets/orders-db-password` и `.secrets/payments-db-password`. При повторном запуске
-валидные файлы сохраняются. Пустой, повреждённый или совпадающий с паролем другой БД секрет вызывает ошибку.
-Оба файла содержат по одной строке UTF-8 с необязательным переводом строки LF. Специальные символы можно записывать
-напрямую, без URL-кодирования.
+`uv run scripts/init_secrets.py` генерирует шесть независимых паролей в `.secrets/`. Для Orders DB используются
+`orders-db-password`, `orders-migrator-password` и `orders-runtime-password`. Файлы Payments DB имеют префикс
+`payments-`. При повторном запуске валидные файлы сохраняются. Пустой, повреждённый или повторяющийся секрет
+вызывает ошибку. Каждый файл содержит одну строку UTF-8 с необязательным переводом строки LF.
+Специальные символы записываются без URL-кодирования.
 
-Compose монтирует каждый файл только в PostgreSQL, миграцию и приложение соответствующей БД.
-PostgreSQL получает путь через `POSTGRES_PASSWORD_FILE`. Python и Alembic подставляют содержимое файла в объект
-SQLAlchemy URL. В конфигурации контейнеров видны пути к секретам и адреса БД. Сами значения хранятся на хосте,
-исключены из Git и контекста сборки, читаются из монтируемых файлов и не передаются в аргументах команд.
+PostgreSQL получает только пароль bootstrap через `POSTGRES_PASSWORD_FILE`. Одноразовая задача provision получает
+пароли трёх ролей своей БД, формирует SCRAM-верификаторы на клиенте и настраивает роли в транзакции.
+Задача migrate получает только пароль migrator, приложение — только пароль runtime. Адреса и пути видны в
+конфигурации Compose. Значения читаются из файлов, исключены из Git и образа и отсутствуют в аргументах команд.
+При ошибке подготовки ролей оператор получает название операции, БД и безопасный код ошибки.
 
 Локальный Docker Compose монтирует обычные файлы. Содержимое хранится открытым текстом на диске и доступно
 пользователям с правами на каталог секретов или администрирование Docker. На Linux генератор создаёт каталог с
@@ -208,23 +220,77 @@ SQLAlchemy URL. В конфигурации контейнеров видны п
 При небезопасных правах генератор завершает работу до записи файлов. Файлы паролей должны быть обычными файлами,
 поскольку генератор отклоняет символические ссылки.
 При ручной настройке используйте отдельный закрытый каталог на хосте и убедитесь, что файлы читаются из контейнера.
-Переопределённые пути держите в `.secrets/` или вне контекста сборки. Демо и интеграционные тесты создают свои пары
+Переопределённые пути держите в `.secrets/` или вне контекста сборки. Демо и интеграционные тесты создают свои наборы
 во временных каталогах, которые удаляются при выходе.
 
-### Существующий стенд и ротация
+### Роли и привилегии PostgreSQL
 
-При обычном перезапуске используйте те же файлы и тома. PostgreSQL применяет `POSTGRES_PASSWORD_FILE` при
-инициализации нового тома. Для уже созданной БД новый пароль нужно также назначить роли внутри PostgreSQL.
+| Роль | Orders DB | Payments DB | Назначение |
+|---|---|---|---|
+| Bootstrap | `orders` | `payments` | Администратор выделенного экземпляра, владелец БД, создание ролей и передача таблиц migrator |
+| Migrator | `orders_migrator` | `payments_migrator` | Подключение к своей БД, создание объектов в `public`, владение таблицами и `alembic_version`, применение Alembic и выдача прав runtime |
+| Runtime | `orders_runtime` | `payments_runtime` | Подключение к своей БД, `USAGE` на `public` и только перечисленные ниже операции |
 
-1. Создайте недостающие файлы при переходе со старого стенда. Для ротации запишите новые значения в соответствующие
-   файлы через локальный редактор.
-2. Остановите приложения командой `docker compose stop order-service payment-service`. Запустите только базы
-   командой `docker compose up -d --wait orders-db payments-db`, сохранив текущие тома.
-3. Войдите в Orders DB через `docker compose exec orders-db psql -U orders -d orders` и выполните `\password orders`.
-   В Payments DB войдите через `docker compose exec payments-db psql -U payments -d payments` и выполните
-   `\password payments`. Для каждой изменяемой роли введите пароль из её файла по запросу `psql`.
-4. Выполните `docker compose up --build -d --force-recreate --wait`. Compose заново монтирует файлы, применяет
-   миграции и проверяет готовность приложений. Данные остаются в тех же именованных томах.
+В `v1.0.0` миграции и приложения подключались под одной bootstrap-ролью каждой БД с `rolsuper=true`.
+В текущей версии migrator и runtime не имеют административных атрибутов или членств. Runtime не владеет
+БД, схемой и таблицами. Права `PUBLIC`, дававшие подключение, создание временных объектов и доступ к прикладной схеме,
+отзываются. Процедура рассчитана на выделенные экземпляры PostgreSQL этого стенда.
+
+| Таблица | SELECT для runtime | INSERT для runtime | UPDATE для runtime |
+|---|---|---|---|
+| Orders DB · `orders` | Все поля для GET и блокировки заказа | Поля нового заказа | Только `status`, также даёт доступ к `SELECT FOR UPDATE` |
+| Payments DB · `payments` | `order_id` для `ON CONFLICT` и `id` для `RETURNING` | Поля результата симуляции | Нет |
+| Обе БД · `outbox` | ID, тема, сериализованное событие, состояние аренды и доставки | ID, тема, сериализованное событие, время создания | `lease_token`, `lease_expires_at`, `published_at`, `attempts`, `next_attempt_at`. Эти права также нужны для `FOR UPDATE SKIP LOCKED` |
+| Обе БД · `processed_events` | `consumer_name`, `event_id` для `ON CONFLICT` и `RETURNING` | `consumer_name`, `event_id` | Нет |
+| Обе БД · `alembic_version` | Нет | Нет | Нет |
+
+Runtime не получает `DELETE`, `TRUNCATE`, DDL, право выдавать привилегии или переключаться на административные роли.
+Идентификаторы создаются приложением, поэтому доступ к последовательностям не нужен. При добавлении таблицы
+в миграции обновите матрицу в `scripts/database_roles.py` только после проверки фактических запросов.
+
+### Обновление существующего стенда
+
+1. Сделайте резервные копии обеих БД. Сохраните прежние файлы `orders-db-password`, `payments-db-password`
+   и исходное имя проекта Compose. Без действующего пароля bootstrap подготовка ролей завершится ошибкой.
+2. Остановите приложения командой `docker compose stop order-service payment-service`. В checkout новой версии
+   выполните `uv run scripts/init_secrets.py`. Генератор добавит четыре файла и сохранит исходные.
+3. Выполните `docker compose up --build -d --wait`. Задачи provision подключаются к имеющимся БД,
+   передают migrator прикладные таблицы и `alembic_version`. Миграции и выдача прав выполняются в одной транзакции.
+   Контейнеры приложений стартуют после её успешного завершения. Именованные тома и данные сохраняются.
+4. При необходимости повторите команду запуска с теми же файлами. Ревизии Alembic не переписываются.
+   Для отдельной повторной проверки используйте `docker compose run --rm --no-deps order-provision`, затем
+   `docker compose run --rm --no-deps order-migrate`. Аналогичные команды доступны для `payment-provision`
+   и `payment-migrate`.
+
+### Ротация
+
+Остановите приложения и замените нужные значения в закрытых файлах через редактор.
+Для migrator и runtime соответствующий provision установит пароль из файла при повторном запуске.
+Если меняется пароль bootstrap на существующем томе, назначьте тот же пароль роли внутри PostgreSQL.
+Войдите через `docker compose exec orders-db psql -U orders -d orders` и используйте интерактивную
+команду `\password orders`. Для Payments DB используйте `docker compose exec payments-db psql -U payments -d payments`
+и `\password payments`. PostgreSQL обрабатывает `POSTGRES_PASSWORD_FILE` только при первой инициализации тома.
+Выполните `docker compose up --build -d --force-recreate --wait`, чтобы перемонтировать файлы и применить пароли,
+сохранив именованные тома.
+
+### Проверка для защиты
+
+На локальном стенде текущей версии покажите атрибуты ролей командой
+`docker compose exec orders-db psql -U orders -d orders -c '\du'`.
+Для Payments DB используйте `docker compose exec payments-db psql -U payments -d payments -c '\du'`.
+Следующая проверка создаёт независимый Compose-проект и проверяет SQLSTATE `42501` при попытках DDL,
+`TRUNCATE`, `DELETE`, смены роли и прав из реально аутентифицированных сессий runtime обеих БД.
+
+```text
+uv run python -m pytest -v integration_tests/test_compose_services.py -k runtime_roles
+```
+
+Для показа безопасного `422` отправьте синтетическое ошибочное значение и убедитесь, что ответ содержит только
+`detail` с указанием поля и типа ошибки.
+
+```text
+curl -i --json '{"amount_minor":"synthetic-probe","currency":"RUB"}' http://127.0.0.1:8000/orders
+```
 
 ## Проверки
 
@@ -245,7 +311,7 @@ CI запускает проверки при открытии и обновле
 набор проверок для полного SHA релиза.
 
 После проверок CD собирает один образ Linux/amd64 из общего Dockerfile. Демо с остановкой и запуском Kafka проверяет
-этот образ в роли обоих сервисов и обеих миграций. Задача публикации загружает проверенный образ из артефакта, сверяет
+сервисы, задачи подготовки ролей и миграции. Задача публикации загружает проверенный образ из артефакта, сверяет
 его ID и публикует его в `ghcr.io/den-sol93/event-driven-order-processing`. Образ получает теги `1.2.3` и
 `sha-<полный SHA>` для Git-тега `v1.2.3`. OCI-метки указывают репозиторий, коммит, версию и описание. Итоговый
 digest указан в **Summary** прогона GitHub Actions.
@@ -277,8 +343,8 @@ access**. После публикации доступность образа н
 ### Запуск из опубликованного образа
 
 Следующие команды PowerShell запускают опубликованный `v1.0.0` из отдельного чистого клона.
-Образ Linux/amd64 содержит исходный релиз. Для показа автоматического восстановления PostgreSQL
-из текущего кода используйте локальную сборку.
+Образ Linux/amd64 содержит исходный релиз. Для показа восстановления PostgreSQL, разделения ролей и безопасного
+HTTP `422` используйте локальную сборку из актуального checkout. Compose-файлы для `v1.0.0` берите из его тега.
 
 ```powershell
 git clone --branch v1.0.0 --depth 1 https://github.com/den-sol93/event-driven-order-processing.git demo-v1
@@ -298,7 +364,7 @@ docker image inspect --format '{{json .Config.Labels}}' $env:ORDER_PROCESSING_IM
 `org.opencontainers.image.revision` с версией и SHA релиза. Для запуска по точному digest укажите значение
 `ghcr.io/den-sol93/event-driven-order-processing@sha256:<digest>` в `ORDER_PROCESSING_IMAGE`.
 
-Для возврата к предыдущему выпуску укажите его тег или digest и повторите `pull` и `up --no-build` с тем же
-именем проекта Compose. Используйте тот же набор файлов секретов и проверьте совместимость схем PostgreSQL
+Для возврата к предыдущему выпуску используйте Compose-файлы этого выпуска, укажите его тег или digest и повторите
+`pull` и `up --no-build` с тем же именем проекта Compose. Используйте действующие файлы секретов и проверьте совместимость схем PostgreSQL
 с выбранным выпуском. Compose сохраняет именованные тома. Для локальной сборки используйте
 `docker compose up --build -d --wait` с основным файлом Compose.

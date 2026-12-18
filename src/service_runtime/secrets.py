@@ -7,7 +7,11 @@ from typing import Callable
 
 SECRET_FILES = {
     "ORDERS_DB_SECRET_FILE": "orders-db-password",
+    "ORDERS_MIGRATOR_SECRET_FILE": "orders-migrator-password",
+    "ORDERS_RUNTIME_SECRET_FILE": "orders-runtime-password",
     "PAYMENTS_DB_SECRET_FILE": "payments-db-password",
+    "PAYMENTS_MIGRATOR_SECRET_FILE": "payments-migrator-password",
+    "PAYMENTS_RUNTIME_SECRET_FILE": "payments-runtime-password",
 }
 _effective_uid: Callable[[], int | None] = getattr(os, "geteuid", lambda: None)
 
@@ -61,7 +65,7 @@ def initialize_secrets(directory: Path) -> dict[str, str]:
             raise SecretError(f"{path.name} — {error}") from None
         else:
             if password in existing:
-                raise SecretError("пароли Orders DB и Payments DB должны различаться")
+                raise SecretError("пароли ролей PostgreSQL должны различаться")
             existing.add(password)
 
     for path in missing:

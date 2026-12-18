@@ -3,12 +3,12 @@ x-app: &app
   build: .
 
 x-orders-database: &orders-database
-  ORDERS_DATABASE_URL: postgresql+psycopg://orders@orders-db:5432/orders
-  ORDERS_DATABASE_PASSWORD_FILE: /run/secrets/orders_db_password
+  ORDERS_DATABASE_URL: postgresql+psycopg://orders_runtime@orders-db:5432/orders
+  ORDERS_DATABASE_PASSWORD_FILE: /run/secrets/orders_runtime_password
 
 x-payments-database: &payments-database
-  PAYMENTS_DATABASE_URL: postgresql+psycopg://payments@payments-db:5432/payments
-  PAYMENTS_DATABASE_PASSWORD_FILE: /run/secrets/payments_db_password
+  PAYMENTS_DATABASE_URL: postgresql+psycopg://payments_runtime@payments-db:5432/payments
+  PAYMENTS_DATABASE_PASSWORD_FILE: /run/secrets/payments_runtime_password
 
 x-service: &service
   <<: *app
@@ -16,28 +16,54 @@ x-service: &service
   stop_grace_period: 20s
 
 services:
-  order-migrate:
+  order-provision:
     <<: *app
-    environment: *orders-database
-    secrets: [orders_db_password]
-    command: ["alembic", "-c", "migrations/order/alembic.ini", "upgrade", "head"]
+    environment:
+      ORDERS_DATABASE_URL: postgresql+psycopg://orders@orders-db:5432/orders
+      ORDERS_DATABASE_PASSWORD_FILE: /run/secrets/orders_db_password
+    secrets: [orders_db_password, orders_migrator_password, orders_runtime_password]
+    command: ["python", "scripts/database_roles.py", "provision", "orders"]
     depends_on:
       orders-db:
         condition: service_healthy
 
-  payment-migrate:
+  payment-provision:
     <<: *app
-    environment: *payments-database
-    secrets: [payments_db_password]
-    command: ["alembic", "-c", "migrations/payment/alembic.ini", "upgrade", "head"]
+    environment:
+      PAYMENTS_DATABASE_URL: postgresql+psycopg://payments@payments-db:5432/payments
+      PAYMENTS_DATABASE_PASSWORD_FILE: /run/secrets/payments_db_password
+    secrets: [payments_db_password, payments_migrator_password, payments_runtime_password]
+    command: ["python", "scripts/database_roles.py", "provision", "payments"]
     depends_on:
       payments-db:
         condition: service_healthy
 
+  order-migrate:
+    <<: *app
+    environment:
+      ORDERS_DATABASE_URL: postgresql+psycopg://orders_migrator@orders-db:5432/orders
+      ORDERS_DATABASE_PASSWORD_FILE: /run/secrets/orders_migrator_password
+    secrets: [orders_migrator_password]
+    command: ["python", "scripts/database_roles.py", "migrate", "orders"]
+    depends_on:
+      order-provision:
+        condition: service_completed_successfully
+
+  payment-migrate:
+    <<: *app
+    environment:
+      PAYMENTS_DATABASE_URL: postgresql+psycopg://payments_migrator@payments-db:5432/payments
+      PAYMENTS_DATABASE_PASSWORD_FILE: /run/secrets/payments_migrator_password
+    secrets: [payments_migrator_password]
+    command: ["python", "scripts/database_roles.py", "migrate", "payments"]
+    depends_on:
+      payment-provision:
+        condition: service_completed_successfully
+
   order-service:
     <<: *service
     command: ["order-service"]
-    secrets: [orders_db_password]
+    secrets: [orders_runtime_password]
     environment:
       <<: *orders-database
       SERVICE_HOST: 0.0.0.0
@@ -59,7 +85,7 @@ services:
   payment-service:
     <<: *service
     command: ["payment-service"]
-    secrets: [payments_db_password]
+    secrets: [payments_runtime_password]
     environment:
       <<: *payments-database
       SERVICE_HOST: 0.0.0.0
@@ -162,8 +188,16 @@ services:
 secrets:
   orders_db_password:
     file: ${ORDERS_DB_SECRET_FILE:-.secrets/orders-db-password}
+  orders_migrator_password:
+    file: ${ORDERS_MIGRATOR_SECRET_FILE:-.secrets/orders-migrator-password}
+  orders_runtime_password:
+    file: ${ORDERS_RUNTIME_SECRET_FILE:-.secrets/orders-runtime-password}
   payments_db_password:
     file: ${PAYMENTS_DB_SECRET_FILE:-.secrets/payments-db-password}
+  payments_migrator_password:
+    file: ${PAYMENTS_MIGRATOR_SECRET_FILE:-.secrets/payments-migrator-password}
+  payments_runtime_password:
+    file: ${PAYMENTS_RUNTIME_SECRET_FILE:-.secrets/payments-runtime-password}
 
 volumes:
   orders-data:

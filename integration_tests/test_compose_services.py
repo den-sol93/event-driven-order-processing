@@ -6,6 +6,8 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from pathlib import Path
 from secrets import token_urlsafe
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -19,17 +21,23 @@ from conftest import (
     stand_secret,
 )
 from httpx2 import Client
+from psycopg.errors import InsufficientPrivilege
 from sqlalchemy import Engine, create_engine, func, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 from testcontainers.compose import DockerCompose
 
-from event_contracts.codec import decode_event
-from event_contracts.schemas import OrderCreated
+from event_contracts.codec import ORDERS_TOPIC, decode_event, encode_event
+from event_contracts.schemas import OrderCreated, OrderCreatedPayload
 from order_service.persistence import orders, outbox
 from payment_service import persistence as payment_db
 from service_runtime.secrets import read_secret
 
 ORDER_BODY = {"amount_minor": 1250, "currency": "RUB"}
+LEGACY_IMAGE = (
+    "ghcr.io/den-sol93/event-driven-order-processing"
+    "@sha256:35a5da38ff5ab29a1a8ad597a45c07bf5b04326b342ae73838ccbd1c940aefd3"
+)
 
 
 @pytest.fixture
@@ -81,9 +89,15 @@ def client(stack: DockerCompose, service: str, port: int) -> Client:
     return Client(base_url=f"http://127.0.0.1:{mapped}", timeout=15, trust_env=False)
 
 
-def observer(stack: DockerCompose, role: str) -> Engine:
+def observer(stack: DockerCompose, role: str, purpose: str = "db") -> Engine:
+    url = stand_database_url(stack, role)
+    if purpose != "db":
+        url = url.set(
+            username=f"{role}_{purpose}",
+            password=read_secret(stand_secret(stack, role, purpose)),
+        )
     return create_engine(
-        stand_database_url(stack, role),
+        url,
         poolclass=NullPool,
         connect_args={"connect_timeout": 5},
     )
@@ -135,10 +149,11 @@ def test_compose_secrets_stay_out_of_logs_and_survive_restart(
     stack = application_stack
     passwords = []
     for role in ("orders", "payments"):
-        file = stand_secret(stack, role)
-        password = read_secret(file) + " ' @:/?#[]%$!\"\\ "
-        file.write_text(password, encoding="utf-8")
-        passwords.append(password)
+        for purpose in ("db", "migrator", "runtime"):
+            file = stand_secret(stack, role, purpose)
+            password = read_secret(file) + " ' @:/?#[]%$!\"\\ "
+            file.write_text(password, encoding="utf-8")
+            passwords.append(password)
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
     up(stack)
 
@@ -146,17 +161,30 @@ def test_compose_secrets_stay_out_of_logs_and_survive_restart(
     assert_secrets_hidden(config, passwords, "конфигурацию Compose")
     services = json.loads(config)["services"]
     for name in ("order", "payment"):
-        secret = f"{name}s_db_password"
-        for service in (f"{name}s-db", f"{name}-service", f"{name}-migrate"):
-            assert [entry["source"] for entry in services[service]["secrets"]] == [
-                secret
-            ]
+        db, migrator, runtime = (
+            f"{name}s_{role}_password" for role in ("db", "migrator", "runtime")
+        )
+        for service, secrets in {
+            f"{name}s-db": {db},
+            f"{name}-service": {runtime},
+            f"{name}-migrate": {migrator},
+            f"{name}-provision": {db, migrator, runtime},
+        }.items():
+            assert {
+                entry["source"] for entry in services[service]["secrets"]
+            } == secrets
             container = run_compose(stack, "ps", "--all", "-q", service).stdout.strip()
             inspected = subprocess.check_output(
                 ["docker", "inspect", container], text=True, timeout=10
             )
             assert_secrets_hidden(inspected, passwords, "конфигурацию контейнера")
-            image = json.loads(inspected)[0]["Image"]
+            info = json.loads(inspected)[0]
+            assert {
+                mount["Destination"].removeprefix("/run/secrets/")
+                for mount in info["Mounts"]
+                if mount["Destination"].startswith("/run/secrets/")
+            } == secrets
+            image = info["Image"]
             image_config = subprocess.check_output(
                 ["docker", "image", "inspect", "--format", "{{json .Config}}", image],
                 text=True,
@@ -187,12 +215,26 @@ def test_compose_secrets_stay_out_of_logs_and_survive_restart(
         entry["level"] for entry in order_logs if entry["order_id"] == str(order_id)
     }
 
-    wrong_file = stand_secret(stack, "orders").with_name("wrong-password")
+    for role in ("orders", "payments"):
+        service = role.removesuffix("s")
+        role_sql = ("exec", "-T", f"{role}-db", "psql", "-U", role, "-d", role, "-c")
+        run_compose(stack, *role_sql, f"ALTER ROLE {role} SET log_statement = 'all'")
+        try:
+            run_compose(stack, "run", "--rm", "--no-deps", "-T", f"{service}-provision")
+            sql_log = run_compose(stack, "logs", "--no-log-prefix", f"{role}-db")
+            diagnostic = sql_log.stdout + sql_log.stderr
+            assert "statement: SELECT current_user, current_database()" in diagnostic
+            assert_secrets_hidden(diagnostic, passwords, "SQL-журнал")
+            assert "SCRAM-SHA-256$" not in diagnostic
+        finally:
+            run_compose(stack, *role_sql, f"ALTER ROLE {role} RESET log_statement")
+
+    wrong_file = stand_secret(stack, "orders", "runtime").with_name("wrong-password")
     wrong_password = token_urlsafe(32)
     wrong_file.write_text(wrong_password, encoding="utf-8")
     wrong_file.chmod(0o644)
     with monkeypatch.context() as environment:
-        environment.setenv("ORDERS_DB_SECRET_FILE", str(wrong_file))
+        environment.setenv("ORDERS_RUNTIME_SECRET_FILE", str(wrong_file))
         with pytest.raises(subprocess.CalledProcessError) as failure:
             run_compose(stack, "run", "--rm", "--no-deps", "-T", "order-service")
     failed_start = failure.value.stdout + failure.value.stderr
@@ -717,3 +759,310 @@ def test_sigterm_interrupts_database_outage_backoff(
         entry["action"] == "Background work exceeded shutdown deadline"
         for entry in logs(stack, "order-service")
     )
+
+
+def assert_runtime_privileges(stack: DockerCompose, database: str) -> None:
+    table = database
+    with observer(stack, database, "runtime").connect() as conn:
+        attributes = conn.exec_driver_sql(
+            "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, "
+            "rolreplication, rolbypassrls, rolinherit FROM pg_roles WHERE rolname = current_user"
+        ).one()
+        assert tuple(attributes) == (f"{database}_runtime", *[False] * 6)
+        assert (
+            conn.exec_driver_sql(
+                "SELECT count(*) FROM pg_auth_members JOIN pg_roles AS role "
+                "ON role.oid = member WHERE role.rolname = current_user"
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            conn.exec_driver_sql(
+                "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()"
+            ).scalar_one()
+            == database
+        )
+        assert (
+            conn.exec_driver_sql(
+                "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='public'"
+            ).scalar_one()
+            == "pg_database_owner"
+        )
+        tables = conn.exec_driver_sql(
+            "SELECT relname, pg_get_userbyid(relowner) FROM pg_class "
+            "WHERE relnamespace='public'::regnamespace AND relkind='r'"
+        ).all()
+        assert {name: owner for name, owner in tables} == dict.fromkeys(
+            (table, "outbox", "processed_events", "alembic_version"),
+            f"{database}_migrator",
+        )
+        assert conn.exec_driver_sql(
+            "SELECT has_database_privilege('postgres','CONNECT'), "
+            "has_database_privilege(current_database(),'TEMP'), "
+            "has_schema_privilege('public','CREATE'), "
+            "has_any_column_privilege('public.outbox','UPDATE WITH GRANT OPTION'), "
+            "has_table_privilege('public.alembic_version','SELECT')"
+        ).one() == (False, False, False, False, False)
+        assert (
+            conn.exec_driver_sql(
+                "SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace "
+                "AND relkind='S'"
+            ).scalar_one()
+            == 0
+        )
+        conn.rollback()
+        for statement in (
+            "CREATE TABLE public.permission_probe (id int)",
+            "CREATE TEMP TABLE permission_probe (id int)",
+            "CREATE SCHEMA permission_probe",
+            f"ALTER TABLE public.{table} ADD COLUMN permission_probe int",
+            f"DROP TABLE public.{table}",
+            f"TRUNCATE public.{table}",
+            f"DELETE FROM public.{table}",
+            "UPDATE public.outbox SET topic = 'permission_probe'",
+            "SELECT created_at FROM public.outbox",
+            "UPDATE public.alembic_version SET version_num = 'permission_probe'",
+            "CREATE ROLE permission_probe",
+            f"ALTER ROLE {database}_runtime SUPERUSER",
+            f"GRANT {database}_migrator TO {database}_runtime",
+            f"SET ROLE {database}_migrator",
+            f"SET ROLE {database}",
+        ):
+            with pytest.raises(DBAPIError) as rejected:
+                conn.exec_driver_sql(statement)
+            assert isinstance(rejected.value.orig, InsufficientPrivilege), statement
+            assert rejected.value.orig.sqlstate == "42501"
+            conn.rollback()
+    with observer(stack, database, "migrator").connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls "
+            "FROM pg_roles WHERE rolname = current_user"
+        ).one() == (False, False, False, False, False)
+        assert conn.exec_driver_sql(
+            "SELECT has_schema_privilege('public','CREATE')"
+        ).scalar_one()
+        # Следующая ревизия может создавать таблицы и изменять прежние.
+        conn.exec_driver_sql("CREATE TABLE public.migration_probe (id integer)")
+        conn.exec_driver_sql(
+            f"ALTER TABLE public.{table} ADD COLUMN migration_probe integer"
+        )
+        assert conn.execute(
+            text(
+                "SELECT has_column_privilege(:role, :table, 'migration_probe', 'SELECT'), "
+                "has_column_privilege(:role, :table, 'migration_probe', 'INSERT')"
+            ),
+            {"role": f"{database}_runtime", "table": f"public.{table}"},
+        ).one() == (False, False)
+        conn.exec_driver_sql("DROP TABLE public.migration_probe")
+        conn.rollback()
+
+
+def seed_order(runtime: Engine, order_id: UUID) -> None:
+    now = datetime.now(UTC)
+    event = OrderCreated(
+        event_id=uuid4(),
+        order_id=order_id,
+        correlation_id=uuid4(),
+        schema_version=1,
+        occurred_at=now,
+        event_type="order.created",
+        payload=OrderCreatedPayload(amount_minor=1250, currency="RUB"),
+    )
+    with runtime.begin() as writer:
+        writer.execute(
+            orders.insert().values(
+                id=order_id,
+                correlation_id=event.correlation_id,
+                amount_minor=1250,
+                currency="RUB",
+                status="pending_payment",
+                created_at=now,
+            )
+        )
+        writer.execute(
+            outbox.insert().values(
+                event_id=event.event_id,
+                order_id=order_id,
+                topic=ORDERS_TOPIC,
+                payload=encode_event(event),
+                created_at=now,
+            )
+        )
+
+
+def test_runtime_roles_allow_business_flows_and_reject_admin_sql(
+    application_stack: DockerCompose,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = application_stack
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    up(stack)
+    for role in ("orders", "payments"):
+        assert_runtime_privileges(stack, role)
+    with client(stack, "order-service", 8000) as http:
+        requested = create_order(http)
+        other = UUID(int=requested.int ^ 1)
+        runtime = observer(stack, "orders", "runtime")
+        try:
+            seed_order(runtime, other)
+        finally:
+            runtime.dispose()
+        for order_id in (requested, other):
+            wait_until(lambda: terminal(http, order_id), "Заказ остался без результата")
+        statuses = {
+            http.get(f"/orders/{order_id}").json()["status"]
+            for order_id in (requested, other)
+        }
+        assert statuses == {"paid", "payment_failed"}
+        marker = f"sensitive-{uuid4().hex}"
+        for response in (
+            http.post("/orders", json={"amount_minor": marker, "currency": "RUB"}),
+            http.post("/orders", json={**ORDER_BODY, marker: marker}),
+            http.post(
+                "/orders",
+                content=f'{{"currency":"{marker}"',
+                headers={"Content-Type": "application/json"},
+            ),
+        ):
+            assert response.status_code == 422 and marker not in response.text
+        assert (
+            marker
+            not in run_compose(stack, "logs", "--no-log-prefix", "order-service").stdout
+        )
+
+
+def legacy_stack(stack: DockerCompose, directory: Path) -> DockerCompose:
+    config = json.loads(run_compose(stack, "config", "--format", "json").stdout)
+    services = config["services"]
+    for database in ("orders", "payments"):
+        service = database.removesuffix("s")
+        secret = f"{database}_db_password"
+        del services[f"{service}-provision"]
+        migration = services[f"{service}-migrate"]
+        migration["command"] = [
+            "alembic",
+            "-c",
+            f"migrations/{service}/alembic.ini",
+            "upgrade",
+            "head",
+        ]
+        migration["depends_on"] = {f"{database}-db": {"condition": "service_healthy"}}
+        for definition in (migration, services[f"{service}-service"]):
+            definition.pop("build")
+            definition["image"] = LEGACY_IMAGE
+            definition["secrets"] = [{"source": secret}]
+            definition["environment"].update(
+                {
+                    f"{database.upper()}_DATABASE_URL": f"postgresql+psycopg://{database}@{database}-db:5432/{database}",
+                    f"{database.upper()}_DATABASE_PASSWORD_FILE": f"/run/secrets/{secret}",
+                }
+            )
+    path = directory / "legacy.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return DockerCompose(ROOT, compose_file_name=str(path), env_file=stack.env_file)
+
+
+def outbox_snapshot(
+    stack: DockerCompose, database: str, order_id: UUID
+) -> tuple[object, ...]:
+    engine = observer(stack, database)
+    try:
+        event_id = order_event(engine, order_id)
+        wait_until(lambda: is_published(engine, event_id), "Outbox ещё не опубликован")
+        with engine.connect() as conn:
+            return tuple(
+                conn.execute(select(outbox).where(outbox.c.event_id == event_id)).one()
+            )
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_v1_with_existing_volumes_and_repeated_migrations(
+    application_stack: DockerCompose,
+    tmp_path: Path,
+) -> None:
+    stack = application_stack
+    legacy = legacy_stack(stack, tmp_path)
+    run_compose(
+        legacy,
+        "up",
+        "--no-build",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "90",
+        "order-service",
+        "payment-service",
+        timeout=300,
+    )
+    with client(legacy, "order-service", 8000) as http:
+        existing = create_order(http)
+        wait_until(
+            lambda: terminal(http, existing), "Релиз не обработал исходный заказ"
+        )
+        order_before = http.get(f"/orders/{existing}").json()
+        outboxes_before = {
+            role: outbox_snapshot(legacy, role, existing)
+            for role in ("orders", "payments")
+        }
+        engine = observer(legacy, "payments")
+        try:
+            with engine.connect() as conn:
+                payment_before = tuple(
+                    conn.execute(
+                        select(payment_db.payments).where(
+                            payment_db.payments.c.order_id == existing
+                        )
+                    ).one()
+                )
+                assert conn.exec_driver_sql(
+                    "SELECT rolsuper FROM pg_roles WHERE rolname=current_user"
+                ).scalar_one()
+        finally:
+            engine.dispose()
+        run_compose(legacy, "stop", "kafka")
+        pending = create_order(http)
+        engine = observer(legacy, "orders")
+        try:
+            pending_event = order_event(engine, pending)
+            assert not is_published(engine, pending_event)
+        finally:
+            engine.dispose()
+
+    run_compose(legacy, "stop", "order-service", "payment-service")
+    up(stack)
+    for service in (
+        "order-provision",
+        "payment-provision",
+        "order-migrate",
+        "payment-migrate",
+    ):
+        run_compose(stack, "run", "--rm", "--no-deps", "-T", service)
+    for role in ("orders", "payments"):
+        assert_runtime_privileges(stack, role)
+        assert outbox_snapshot(stack, role, existing) == outboxes_before[role]
+    engine = observer(stack, "payments")
+    try:
+        with engine.connect() as conn:
+            assert (
+                tuple(
+                    conn.execute(
+                        select(payment_db.payments).where(
+                            payment_db.payments.c.order_id == existing
+                        )
+                    ).one()
+                )
+                == payment_before
+            )
+    finally:
+        engine.dispose()
+    with client(stack, "order-service", 8000) as http:
+        assert http.get(f"/orders/{existing}").json() == order_before
+        wait_until(
+            lambda: terminal(http, pending),
+            "Старый outbox не продолжил обработку",
+            seconds=90,
+        )
+        assert outbox_snapshot(stack, "orders", pending)[0] == pending_event
+        new_order = create_order(http)
+        wait_until(lambda: terminal(http, new_order), "Новый заказ не обработан")

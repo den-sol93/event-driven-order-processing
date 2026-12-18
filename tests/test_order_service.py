@@ -167,6 +167,79 @@ def test_invalid_uuid(
     begin.assert_not_called()
 
 
+def test_validation_never_exposes_user_data(
+    database: tuple[MagicMock, AsyncMock, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, _, begin = database
+    marker = f"sensitive-{uuid4().hex}"
+    with (
+        TestClient(http.create_app(DB_URL)) as client,
+        caplog.at_level(logging.DEBUG, logger="order_service"),
+    ):
+        requests = (
+            (
+                client.post(
+                    "/orders", json={"amount_minor": marker, "currency": "RUB"}
+                ),
+                ["body", "amount_minor"],
+                "int_type",
+            ),
+            (
+                client.post("/orders", json={**ORDER_REQUEST, marker: marker}),
+                ["body"],
+                "extra_forbidden",
+            ),
+            (
+                client.post(
+                    "/orders",
+                    content=f'{{"currency":"{marker}"',
+                    headers={"Content-Type": "application/json"},
+                ),
+                ["body"],
+                "json_invalid",
+            ),
+            (client.post("/orders", json=[marker]), ["body"], "invalid_request"),
+            (
+                client.get(f"/orders/{marker}"),
+                ["path", "order_id"],
+                "string_pattern_mismatch",
+            ),
+        )
+        for reply, path, code in requests:
+            assert reply.status_code == 422
+            assert marker not in reply.text
+            errors = reply.json()["detail"]
+            assert len(errors) == 1
+            assert errors[0]["loc"] == path and errors[0]["type"] == code
+            assert set(errors[0]) == {"loc", "msg", "type"}
+            assert errors[0]["msg"]
+    begin.assert_not_called()
+    assert all(
+        marker not in record.getMessage() and record.exc_info is None
+        for record in caplog.records
+        if record.name.startswith(("order_service", "service_runtime", "uvicorn"))
+    )
+
+
+def test_openapi_documents_sanitized_validation_response(
+    database: tuple[MagicMock, AsyncMock, MagicMock],
+) -> None:
+    with TestClient(http.create_app(DB_URL)) as client:
+        spec = client.get("/openapi.json").json()
+        for path, method in (("/orders", "post"), ("/orders/{order_id}", "get")):
+            responses = spec["paths"][path][method]["responses"]
+            schema = responses["422"]["content"]["application/json"]["schema"]
+            assert schema["$ref"] == "#/components/schemas/ValidationResponse"
+        issue = spec["components"]["schemas"]["ValidationIssue"]
+        response = spec["components"]["schemas"]["ValidationResponse"]
+        assert set(response["properties"]) == {"detail"}
+        assert set(issue["properties"]) == {"loc", "msg", "type"}
+        assert (
+            not response["additionalProperties"] and not issue["additionalProperties"]
+        )
+
+
 @pytest.mark.parametrize("fail_during_commit", [False, True])
 def test_commit_error(
     database: tuple[MagicMock, AsyncMock, MagicMock],

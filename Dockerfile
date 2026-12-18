@@ -25,6 +25,7 @@ WORKDIR /app
 RUN python -m pip uninstall --yes pip
 COPY --from=build /app/.venv /app/.venv
 COPY migrations/ migrations/
+COPY scripts/database_roles.py scripts/
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PATH="/app/.venv/bin:$PATH"
 USER 10001:10001
 EXPOSE 8000 8001

@@ -10,6 +10,9 @@
 !src/**
 !migrations/
 !migrations/**
+!scripts/
+scripts/*
+!scripts/database_roles.py
 **/__pycache__/
 **/*.pyc
 **/.secrets/
