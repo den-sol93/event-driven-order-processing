@@ -6,7 +6,8 @@ import math
 import os
 import subprocess
 import webbrowser
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,7 @@ KAFKA_BIN = "/opt/kafka/bin"
 POLL_INTERVAL = 0.25
 POLL_TIMEOUT = 30
 RECOVERY_TIMEOUT = 90
+CLEANUP_RETRY_DELAY = 1
 PREBUILT_FLAGS = ("--no-build", "--pull", "never")
 OFFLINE_PREPARATION = (
     "До отключения сети выполните uv sync --locked, подготовьте образ приложения "
@@ -453,6 +455,20 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             f"No publication and committed offset found for order {order.id}"
         )
 
+    @contextmanager
+    def cleanup_stand(self) -> Iterator[None]:
+        flags = ("--rmi", "local") if self.image is None else ()
+        try:
+            yield
+        except KeyboardInterrupt, subprocess.TimeoutExpired:
+            # Docker может закончить создание контейнера после остановки клиента Compose.
+            with suppress(RuntimeError, subprocess.TimeoutExpired):
+                self.compose("down", "--volumes", *flags, timeout=90)
+            sleep(CLEANUP_RETRY_DELAY)
+            raise
+        finally:
+            self.compose("down", "--volumes", *flags, timeout=90)
+
     def run(self) -> None:
         with (
             TemporaryDirectory(prefix="order-demo-secrets-") as directory,
@@ -461,10 +477,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             self.settings.update(initialize_secrets(Path(directory)))
             if self.offline:
                 self.check_offline_environment()
-            cleanup_flags = ("--rmi", "local") if self.image is None else ()
-            cleanup.callback(
-                self.compose, "down", "--volumes", *cleanup_flags, timeout=90
-            )
+            cleanup.enter_context(self.cleanup_stand())
             if self.interactive:
                 print(
                     f"Запускаем изолированный стенд {self.project} с LOG_LEVEL=DEBUG."

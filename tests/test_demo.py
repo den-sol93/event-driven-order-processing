@@ -207,3 +207,23 @@ def test_offline_pause_never_opens_swagger(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr("builtins.input", Mock(return_value="s"))
     demo.Demo(interactive=True, image="app:local", offline=True).pause("API")
     browser.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error", [KeyboardInterrupt(), subprocess.TimeoutExpired("docker compose up", 60)]
+)
+def test_cleanup_retries_after_interrupted_compose(
+    error: BaseException, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = demo.Demo(image="app:local")
+    compose = Mock(side_effect=[RuntimeError("container creation in progress"), ""])
+    wait = Mock()
+    monkeypatch.setattr(program, "compose", compose)
+    monkeypatch.setattr(demo, "sleep", wait)
+
+    with pytest.raises(type(error)) as interrupted, program.cleanup_stand():
+        raise error
+
+    assert interrupted.value is error
+    wait.assert_called_once_with(demo.CLEANUP_RETRY_DELAY)
+    assert compose.mock_calls == [call("down", "--volumes", timeout=90)] * 2
