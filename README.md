@@ -93,12 +93,13 @@ uv run --no-sync --offline --no-python-downloads python -u scripts/demo.py --ima
 curl -i http://127.0.0.1:8000/health
 curl -i http://127.0.0.1:8000/ready
 curl -i --json '{"amount_minor":1250,"currency":"RUB"}' http://127.0.0.1:8000/orders
-curl -i http://127.0.0.1:8000/orders/<order_id>
+ORDER_ID='подставьте-uuid-из-ответа'
+curl -i "http://127.0.0.1:8000/orders/$ORDER_ID"
 curl -i --json '{"amount_minor":"invalid","currency":"RUB"}' http://127.0.0.1:8000/orders
 curl -i http://127.0.0.1:8000/openapi.json
 ```
 
-В четвёртой команде замените `<order_id>` на UUID из ответа POST. Заказ возвращается со статусом `201 pending_payment`, затем один из итоговых статусов `paid` или `payment_failed` виден через GET. Допустимая сумма в минимальных денежных единицах от 1 до 2⁶³−1. Валюты `RUB`, `USD`, `EUR`. Неизвестный UUID возвращает `404`. Безопасный ответ `422` содержит список `detail` с `loc`, `msg` и `type`. Неизвестные имена полей и повреждённый JSON указывают на `body`.
+Укажите UUID из ответа POST в `ORDER_ID`. Заказ возвращается со статусом `201 pending_payment`, затем один из итоговых статусов `paid` или `payment_failed` виден через GET. Допустимая сумма в минимальных денежных единицах от 1 до 2⁶³−1. Валюты `RUB`, `USD`, `EUR`. Неизвестный UUID возвращает `404`. Безопасный ответ `422` содержит список `detail` с `loc`, `msg` и `type`. Неизвестные имена полей и повреждённый JSON указывают на `body`.
 
 ## Управление секретами и привилегиями
 
@@ -147,7 +148,7 @@ docker compose logs --no-color --no-log-prefix order-service payment-service |
 
    ```powershell
    docker compose logs --no-color --no-log-prefix order-service payment-service |
-       ForEach-Object { $_ | ConvertFrom-Json -ErrorAction SilentlyContinue } |
+       ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} } |
        Where-Object { $_.action -eq 'Event blocked its partition' } |
        Select-Object time,service,reason,topic,partition,offset,order_id,event_id,correlation_id
    ```
