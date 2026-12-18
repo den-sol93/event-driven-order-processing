@@ -49,36 +49,44 @@ uv run scripts/demo.py --interactive
 
 ## Запуск опубликованного Docker-образа
 
-Используйте файлы Compose из тега `v1.0.0`. У этого релиза свой набор файлов секретов и прежняя модель ролей. Пример для PowerShell в отдельном каталоге.
+Актуальный релиз — [v1.0.1](https://github.com/den-sol93/event-driven-order-processing/tree/v1.0.1) для Linux/amd64. Версия `1.0.1` доступна в [GHCR](https://github.com/den-sol93/event-driven-order-processing/pkgs/container/event-driven-order-processing). Digest опубликованного образа — `sha256:92e47ca52f67e42c80770776a45adc837b6e0da9760dc2701db24a7509abe7ad`.
+
+Возьмите Compose-файлы из релизного тега и запустите отдельный проект. Команды для PowerShell.
 
 ```powershell
-git clone --branch v1.0.0 --depth 1 https://github.com/den-sol93/event-driven-order-processing.git demo-v1
-cd demo-v1
+git clone --branch v1.0.1 --depth 1 https://github.com/den-sol93/event-driven-order-processing.git demo-v101
+Set-Location demo-v101
 uv run scripts/init_secrets.py
-$env:ORDER_PROCESSING_IMAGE = 'ghcr.io/den-sol93/event-driven-order-processing:1.0.0'
-docker compose -f compose.yaml -f compose.image.yaml pull
-docker compose -f compose.yaml -f compose.image.yaml up --no-build -d --wait
-docker buildx imagetools inspect $env:ORDER_PROCESSING_IMAGE
+$env:ORDER_PROCESSING_IMAGE = 'ghcr.io/den-sol93/event-driven-order-processing@sha256:92e47ca52f67e42c80770776a45adc837b6e0da9760dc2701db24a7509abe7ad'
+docker compose -p demo-v101 -f compose.yaml -f compose.image.yaml pull
+docker compose -p demo-v101 -f compose.yaml -f compose.image.yaml up --no-build --pull never -d --wait
+Invoke-RestMethod http://127.0.0.1:8000/ready
+Invoke-RestMethod http://127.0.0.1:8001/ready
 docker image inspect --format '{{json .Config.Labels}}' $env:ORDER_PROCESSING_IMAGE
 ```
 
-В Bash задайте переменную командой `export ORDER_PROCESSING_IMAGE=ghcr.io/den-sol93/event-driven-order-processing:1.0.0`. Для интерактивного демо самого релиза используйте `uv run scripts/demo.py --image <образ> --interactive` в его checkout. Автономный режим, восстановление PostgreSQL, разделение ролей и безопасный формат 422 показывайте из текущего checkout.
+При занятых портах задайте альтернативные значения из `.env.example`. Для остановки с сохранением данных повторите префикс `docker compose -p demo-v101 -f compose.yaml -f compose.image.yaml` с командой `down`. В Bash используйте `export ORDER_PROCESSING_IMAGE='ghcr.io/den-sol93/event-driven-order-processing@sha256:92e47ca52f67e42c80770776a45adc837b6e0da9760dc2701db24a7509abe7ad'`.
+
+Предыдущий [v1.0.0](https://github.com/den-sol93/event-driven-order-processing/tree/v1.0.0) по-прежнему опубликован как `ghcr.io/den-sol93/event-driven-order-processing:1.0.0`. Для него берите Compose-файлы из `v1.0.0` и используйте прежние bootstrap-роли и два файла секретов. Автономное демо, восстановление PostgreSQL, разделение ролей и безопасный формат 422 доступны в `v1.0.1`. При переходе между выпусками с существующими данными применяйте инструкцию обновления ролей ниже.
 
 ## Подготовка и запуск автономного демо
 
-Подготовьте окружение в корне текущего checkout, пока сеть доступна.
+В checkout `v1.0.1` подготовьте окружение до отключения сети. Команды для PowerShell скачивают опубликованный образ.
 
-```console
+```powershell
 uv python install
 uv sync --locked
-docker build -t order-processing-defense:local .
+$env:ORDER_PROCESSING_IMAGE = 'ghcr.io/den-sol93/event-driven-order-processing@sha256:92e47ca52f67e42c80770776a45adc837b6e0da9760dc2701db24a7509abe7ad'
+docker pull $env:ORDER_PROCESSING_IMAGE
 docker compose -f compose.yaml -f compose.demo.yaml pull --ignore-buildable
 ```
 
+Для показа из checkout разработки можно собрать `docker build -t order-processing-defense:local .` и задать `$env:ORDER_PROCESSING_IMAGE = 'order-processing-defense:local'` вместо скачивания образа приложения. PostgreSQL и Kafka подготавливаются той же командой Compose.
+
 Запустите Docker локально. Автономный запуск проверяет Engine, Compose и все образы из итоговой конфигурации. Он использует готовый образ приложения, локальные PostgreSQL и Kafka и уже установленное Python-окружение.
 
-```console
-uv run --no-sync --offline --no-python-downloads python -u scripts/demo.py --image order-processing-defense:local --interactive --offline
+```powershell
+uv run --no-sync --offline --no-python-downloads python -u scripts/demo.py --image $env:ORDER_PROCESSING_IMAGE --interactive --offline
 ```
 
 В начале демо показывает адрес локальной схемы `/openapi.json`. Нажимайте Enter для перехода между этапами. Скрипт сам выполняет `GET /health`, `GET /ready`, ошибочный и корректный `POST /orders`, затем читает заказ через `GET /orders/{order_id}`. Все ответы получены от запущенного сервиса.
