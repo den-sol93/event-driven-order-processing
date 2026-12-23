@@ -56,7 +56,7 @@ async def check_database(engine: AsyncEngine) -> None:
 
 
 def is_database_unavailable(error: SQLAlchemyError) -> bool:
-    """Распознаёт сбой доступа к ранее проверенной БД, включая разрыв при коммите."""
+    """Распознает сбой доступа к ранее проверенной БД, включая разрыв при коммите."""
     if isinstance(error, PoolTimeout):
         return True
     if not isinstance(error, DBAPIError) or not isinstance(
@@ -68,8 +68,8 @@ def is_database_unavailable(error: SQLAlchemyError) -> bool:
         return cause.sqlstate in CONNECTION_STATES
     if error.connection_invalidated or isinstance(cause, ConnectionTimeout):
         return True
-    # При ошибке подключения libpq может вернуть только текст, ещё без SQLSTATE.
-    # Учётные данные, имя БД и схема проверяются отдельно при запуске и в SQL.
+    # При ошибке подключения libpq может вернуть только текст, еще без SQLSTATE.
+    # Учетные данные, имя БД и схема проверяются отдельно при запуске и в SQL.
     message = str(cause).lower()
     if "fatal:" in message:
         return message.rsplit("fatal:", 1)[1].lstrip().startswith(LIBPQ_STARTUP_ERRORS)

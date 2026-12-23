@@ -112,7 +112,7 @@ async def insert_event(
     *,
     topic: str | None = None,
 ) -> bytes:
-    # Используем допустимое представление с нестандартным форматированием, чтобы заметить повторную сериализацию.
+    # Нестандартное форматирование позволяет обнаружить повторную сериализацию.
     payload = b" " + encode_event(event) + b"\n"
     async with engine.begin() as conn:
         await conn.execute(

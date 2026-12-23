@@ -62,7 +62,7 @@ class Assignment(ConsumerRebalanceListener):
         self.partitions.clear()
         self.readiness.ready = False
         if self.pending_commit is not None:
-            # Отменяем повторы. Уже сформированный защищенный запрос aiokafka
+            # Отмена прекращает повторы. Уже сформированный защищенный запрос aiokafka
             # сохраняет исходное поколение, поэтому брокер отклонит его при смене поколения.
             self.pending_commit.cancel()
 

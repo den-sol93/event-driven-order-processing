@@ -1,6 +1,6 @@
 # Общий образ для всех сервисов обработки заказов и платежей.
 x-image: &prebuilt
-  image: "${ORDER_PROCESSING_IMAGE:?Задайте ORDER_PROCESSING_IMAGE}"
+  image: "${ORDER_PROCESSING_IMAGE:?Требуется ORDER_PROCESSING_IMAGE}"
 
 services:
   order-provision:

@@ -28,11 +28,11 @@ RECOVERY_TIMEOUT = 90
 CLEANUP_RETRY_DELAY = 1
 PREBUILT_FLAGS = ("--no-build", "--pull", "never")
 OFFLINE_PREPARATION = (
-    "До отключения сети выполните uv sync --locked, подготовьте образ приложения "
-    "(например, docker build -t <образ> .) и загрузите инфраструктуру командой "
+    "До отключения сети выполнить uv sync --locked, подготовить образ приложения "
+    "(например, docker build -t <образ> .) и загрузить образы PostgreSQL и Kafka командой "
     "docker compose -f compose.yaml "
     "-f compose.demo.yaml pull --ignore-buildable. "
-    "Также можно импортировать сохранённые образы командой docker load."
+    "Также можно импортировать сохраненные образы командой docker load."
 )
 
 
@@ -111,12 +111,12 @@ class Demo:
         if self.interactive:
             print(f"\n{explanation}", flush=True)
             if self.offline:
-                input("Enter — продолжить: ")
+                input("Enter - продолжить: ")
                 return
-            while input("Enter — продолжить, s — открыть Swagger UI: ").lower() == "s":
+            while input("Enter - продолжить, s - открыть Swagger UI: ").lower() == "s":
                 url = f"{self.api}/docs"
                 if not webbrowser.open(url):
-                    print(f"Откройте Swagger UI по адресу {url}", flush=True)
+                    print(f"Открыть Swagger UI по адресу {url}", flush=True)
 
     def show(self, title: str, **fields: object) -> None:
         if self.interactive:
@@ -263,15 +263,15 @@ class Demo:
             engine = self.docker("info", "--format", "{{.ServerVersion}}")
         except OSError, subprocess.TimeoutExpired:
             raise OfflinePreparationError(
-                "Docker Engine недоступен. Запустите Docker."
+                "Docker Engine недоступен. Запустить Docker."
             ) from None
         if engine.returncode:
-            raise OfflinePreparationError("Docker Engine недоступен. Запустите Docker.")
+            raise OfflinePreparationError("Docker Engine недоступен. Запустить Docker.")
         try:
             self.compose("version", "--short")
         except RuntimeError, subprocess.TimeoutExpired:
             raise OfflinePreparationError(
-                "Docker Compose недоступен. Проверьте установку."
+                "Docker Compose недоступен. Проверить установку."
             ) from None
         try:
             services = json_object(self.compose("config", "--format", "json"))[
@@ -479,9 +479,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 self.check_offline_environment()
             cleanup.enter_context(self.cleanup_stand())
             if self.interactive:
-                print(
-                    f"Запускаем изолированный стенд {self.project} с LOG_LEVEL=DEBUG."
-                )
+                print(f"Запуск изолированного стенда {self.project} с LOG_LEVEL=DEBUG.")
             startup_flags: tuple[str, ...] = ("--build",)
             if self.image is not None and not self.offline:
                 self.compose(
@@ -514,7 +512,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 else f"Swagger UI доступен по адресу {self.api}/docs."
             )
             self.pause(
-                f"{api_help} Проверим HTTP API и обработаем заказ при работающей Kafka."
+                f"{api_help} Проверить HTTP API и обработать заказ при работающей Kafka."
             )
             self.show_api()
             initial_offsets = self.offsets()
@@ -525,7 +523,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 normal, terminal, initial_offsets
             )
             self.show(
-                "PostgreSQL и подтверждённая позиция Kafka", outbox=outbox, kafka=kafka
+                "PostgreSQL и подтвержденная позиция Kafka", outbox=outbox, kafka=kafka
             )
             self.show_logs(normal)
             emit(
@@ -541,7 +539,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             )
 
             self.pause(
-                "Остановим Kafka и создадим ещё один заказ через тот же HTTP API."
+                "Остановить Kafka и создать еще один заказ через тот же HTTP API."
             )
             self.compose("stop", "kafka")
             if not self.compose("ps", "--status", "exited", "-q", "kafka"):
@@ -582,7 +580,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             )
 
             self.pause(
-                "Запустим Kafka и проследим доставку события для того же заказа."
+                "Запустить Kafka и проверить доставку события для того же заказа."
             )
             recovery_started = monotonic()
             recovery_flags = PREBUILT_FLAGS if self.offline else ()
@@ -606,7 +604,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
             if outbox["event_id"] != pending["event_id"]:
                 raise RuntimeError("The event_id changed")
             self.show(
-                "PostgreSQL после восстановления и подтверждённая позиция Kafka",
+                "PostgreSQL после восстановления и подтвержденная позиция Kafka",
                 outbox=outbox,
                 kafka=kafka,
             )
@@ -620,7 +618,7 @@ FROM orders o JOIN outbox b ON b.order_id = o.id WHERE o.id = '{order.id}';
                 kafka=kafka,
             )
             self.pause(
-                "Обработка завершена. Стенд демо будет удалён после продолжения."
+                "Обработка завершена. После нажатия Enter скрипт удалит стенд демо."
             )
 
 

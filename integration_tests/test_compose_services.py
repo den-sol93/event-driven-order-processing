@@ -968,7 +968,7 @@ def outbox_snapshot(
     engine = observer(stack, database)
     try:
         event_id = order_event(engine, order_id)
-        wait_until(lambda: is_published(engine, event_id), "Outbox ещё не опубликован")
+        wait_until(lambda: is_published(engine, event_id), "Outbox еще не опубликован")
         with engine.connect() as conn:
             return tuple(
                 conn.execute(select(outbox).where(outbox.c.event_id == event_id)).one()

@@ -672,8 +672,8 @@ def test_rebalance_during_driver_commit_fences_inflight_request(case: Case) -> N
             inflight: list[asyncio.Task[object]] = []
 
             async with connected(case, service.process, client_id="z-original") as old:
-                # Вставляем задержку внутри защищенной попытки commit после того,
-                # как aiokafka сформировал запрос с номером поколения группы.
+                # Тест задерживает защищенный commit после формирования запроса
+                # с номером поколения группы.
                 coordinator = getattr(old.consumer, "_coordinator")
                 send_request = coordinator._send_req
 

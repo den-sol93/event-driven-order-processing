@@ -79,7 +79,7 @@ def test_initialize_rejects_file_symlink_before_creating_any_secret(
     except OSError:
         if os.name != "nt":
             raise
-        # Windows может запрещать создание ссылок текущей учётной записи.
+        # Windows может запрещать создание ссылок текущей учетной записи.
         original_is_symlink = Path.is_symlink
         monkeypatch.setattr(
             Path, "is_symlink", lambda path: path == link or original_is_symlink(path)

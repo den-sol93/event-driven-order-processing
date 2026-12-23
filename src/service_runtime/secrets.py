@@ -56,13 +56,13 @@ def initialize_secrets(directory: Path) -> dict[str, str]:
     missing = []
     for path in paths.values():
         if path.is_symlink():
-            raise SecretError(f"{path.name} — символические ссылки запрещены")
+            raise SecretError(f"{path.name} - символические ссылки запрещены")
         try:
             password = read_secret(path)
         except SecretMissing:
             missing.append(path)
         except SecretError as error:
-            raise SecretError(f"{path.name} — {error}") from None
+            raise SecretError(f"{path.name} - {error}") from None
         else:
             if password in existing:
                 raise SecretError("пароли ролей PostgreSQL должны различаться")

@@ -521,7 +521,7 @@ async def test_external_cancel_during_stop_is_deferred_and_propagated(
         await entered.wait()
         assert not readiness.ready
         task.cancel("external cancellation")
-        # Даем владельцу задачи обработать отмену, пока stop заблокирован.
+        # Владелец задачи получает управление, пока stop заблокирован.
         await asyncio.sleep(0)
         assert not task.done()
         release.set()

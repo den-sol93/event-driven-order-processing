@@ -1,6 +1,6 @@
 FROM python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS base
 
-# Применяем доступные исправления безопасности Debian для затронутых пакетов.
+# Обновление пакетов Debian с исправлениями безопасности.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
         libc-bin libc6 libssl3t64 libzstd1 login.defs openssl openssl-provider-legacy passwd \

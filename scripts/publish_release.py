@@ -57,8 +57,8 @@ def ghcr_get(path: str, authorization: str) -> tuple[int, str | None, bytes]:
 
 def registry_token(package: str, actor: str, credential: str) -> str:
     basic = base64.b64encode(f"{actor}:{credential}".encode()).decode("ascii")
-    # При первой публикации запрашиваем область записи, доступ на чтение
-    # несуществующего пакета сам по себе GHCR может отклонить.
+    # При первой публикации нужен доступ на запись: GHCR может отклонить
+    # запрос на чтение пакета, которого еще нет.
     query = urlencode(
         {"service": "ghcr.io", "scope": f"repository:{package}:pull,push"}
     )
